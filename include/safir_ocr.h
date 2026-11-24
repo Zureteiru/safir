@@ -171,7 +171,7 @@ void safir_ocr_vocr_spotter_stats(unsigned *runs, unsigned *fallbacks);
 
 /* Two-pass scan of a JPEG screenshot (see safir_ocr_vocr.c). Pass 1 finds lines at half
  * resolution; pass 2 re-reads each line as its own band, at full resolution when small. */
-#define SAFIR_SCAN_MAX_BLOCKS 12
+#define SAFIR_SCAN_MAX_BLOCKS 20 /* 16 lines (SAFIR_MAX_LINES_PER_BOX) plus a few junk bands */
 typedef struct SafirScanBlock { /* one text line */
     SafirRect screen;   /* screen pixels covered */
     uint8_t scale;      /* 1 = full resolution, 2 = half */
