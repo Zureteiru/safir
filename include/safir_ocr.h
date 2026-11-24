@@ -194,6 +194,11 @@ typedef struct SafirScanPlan {
  */
 int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
                        bool half_ready, SafirScanPlan *plan);
+/* The same plan and the same bytes in buf, from one JPEG pass: the region is decoded once at
+ * full resolution into `full` (region.w * region.h bytes, e.g. spare lent model memory after
+ * the JPEG) and everything else is cut from it. -3 when full_cap is too small. */
+int safir_scan_prepare_full(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
+                            uint8_t *full, size_t full_cap, SafirScanPlan *plan);
 
 /* Host diagnostics: print pass-1 lines to stderr. */
 void safir_scan_set_debug(bool on);

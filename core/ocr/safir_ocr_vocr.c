@@ -1766,8 +1766,68 @@ static size_t block_bytes(const SafirScanBlock *b) {
     return (size_t)((b->screen.w + b->scale - 1) / b->scale) * (size_t)((b->screen.h + b->scale - 1) / b->scale);
 }
 
+/* Target t (inside region) cut from `full`, the region decoded at full resolution (row stride
+ * region.w): the same bytes safir_jpeg_crop_multi() would decode, rounding included. */
+static void crop_from_full(const uint8_t *full, SafirRect region, const SafirJpegTarget *t) {
+    const size_t fw = region.w, w = t->rect.w, h = t->rect.h;
+    const uint8_t *src = full + (size_t)(t->rect.y - region.y) * fw + (size_t)(t->rect.x - region.x);
+    if (t->scale == 1) {
+        for (size_t y = 0; y < h; ++y) memcpy(t->out + y * w, src + y * fw, w);
+        return;
+    }
+    const size_t ow = (w + 1) / 2, oh = (h + 1) / 2;
+    memset(t->out, 0, ow * oh);
+    for (size_t y = 0; y < h; ++y) {
+        uint8_t *drow = t->out + (y >> 1) * ow;
+        const uint8_t *srow = src + y * fw;
+        for (size_t x = 0; x < w; ++x) {
+            const uint32_t v = (uint32_t)drow[x >> 1] + ((srow[x] + 2u) >> 2);
+            drow[x >> 1] = (uint8_t)(v > 255u ? 255u : v);
+        }
+    }
+    if (w & 1)
+        for (size_t y = 0; y < oh; ++y) {
+            const uint32_t v = (uint32_t)t->out[y * ow + ow - 1] * 2u;
+            t->out[y * ow + ow - 1] = (uint8_t)(v > 255u ? 255u : v);
+        }
+    if (h & 1)
+        for (size_t x = 0; x < ow; ++x) {
+            const uint32_t v = (uint32_t)t->out[(oh - 1) * ow + x] * 2u;
+            t->out[(oh - 1) * ow + x] = (uint8_t)(v > 255u ? 255u : v);
+        }
+}
+
+/* Decodes the targets from the JPEG, or cuts them from the full-resolution region. */
+static int crop_targets(const uint8_t *jpeg, size_t jpeg_size, const uint8_t *full, SafirRect region,
+                        const SafirJpegTarget *t, size_t count) {
+    if (!full) return safir_jpeg_crop_multi(jpeg, jpeg_size, t, count);
+    for (size_t i = 0; i < count; ++i) crop_from_full(full, region, &t[i]);
+    return 0;
+}
+
+static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
+                        bool half_ready, const uint8_t *full, SafirScanPlan *plan);
+
 int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
                        bool half_ready, SafirScanPlan *plan) {
+    return scan_prepare(jpeg, jpeg_size, region, buf, buf_cap, half_ready, NULL, plan);
+}
+
+int safir_scan_prepare_full(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
+                            uint8_t *full, size_t full_cap, SafirScanPlan *plan) {
+    if (!jpeg || !buf || !plan || !full || region.w < 8 || region.h < 8) return -1;
+    if ((size_t)region.w * region.h > full_cap) return -3;
+    if ((size_t)((region.w + 1) / 2) * ((region.h + 1) / 2) > buf_cap) return -2;
+    const SafirJpegTarget whole = { region, 1, full };
+    int rc = safir_jpeg_crop_multi(jpeg, jpeg_size, &whole, 1); /* the only JPEG pass */
+    if (rc != 0) return rc;
+    const SafirJpegTarget half = { region, 2, buf };
+    crop_from_full(full, region, &half);
+    return scan_prepare(jpeg, jpeg_size, region, buf, buf_cap, true, full, plan);
+}
+
+static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
+                        bool half_ready, const uint8_t *full, SafirScanPlan *plan) {
     if (!jpeg || !buf || !plan || region.w < 8 || region.h < 8) return -1;
     memset(plan, 0, sizeof(*plan));
     const uint16_t hw = (uint16_t)((region.w + 1) / 2), hh = (uint16_t)((region.h + 1) / 2);
@@ -1842,7 +1902,7 @@ int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, 
             nrt++;
         }
         bool replaced[VOCR_LINES_MAX] = { false };
-        if (nrt > 0 && safir_jpeg_crop_multi(jpeg, jpeg_size, rt, nrt) == 0) {
+        if (nrt > 0 && crop_targets(jpeg, jpeg_size, full, region, rt, nrt) == 0) {
             for (unsigned a = 0; a < nrt; ++a) {
                 const SafirRect R = rt[a].rect;
                 uint8_t *px = rt[a].out;
@@ -1929,7 +1989,7 @@ int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, 
         off += align16((uint32_t)block_bytes(b));
     }
     if (plan->count == 0) return 0;
-    rc = safir_jpeg_crop_multi(jpeg, jpeg_size, t, plan->count);
+    rc = crop_targets(jpeg, jpeg_size, full, region, t, plan->count);
     if (rc != 0) {
         plan->count = 0;
         return rc;

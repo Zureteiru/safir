@@ -61,11 +61,22 @@ int safir_jpeg_crop_multi(const uint8_t *jpeg, size_t jpeg_size, const SafirJpeg
         const uint32_t mcu_y = (uint32_t)my * (uint32_t)info.m_MCUHeight;
         if (mcu_y >= y_end) break; /* everything below the lowest rectangle can be skipped */
         for (int mx = 0; mx < info.m_MCUSPerRow; ++mx) {
+            const uint32_t mcu_x = (uint32_t)mx * (uint32_t)info.m_MCUWidth;
+            /* Caps:sc JPEGs have no restart markers, so every MCU before the region has to be
+             * read; but only the ones inside a rectangle need pixels (IDCT and colour are about
+             * two thirds of the decode time). */
+            bool wanted = false;
+            for (size_t i = 0; i < count && !wanted; ++i) {
+                const SafirJpegTarget *t = &targets[i];
+                wanted = mcu_y < (uint32_t)t->rect.y + t->rect.h && mcu_y + (uint32_t)info.m_MCUHeight > t->rect.y &&
+                         mcu_x < (uint32_t)t->rect.x + t->rect.w && mcu_x + (uint32_t)info.m_MCUWidth > t->rect.x;
+            }
+            pjpeg_set_skip_pixels(wanted ? 0 : 1);
             rc = pjpeg_decode_mcu();
             if (rc == PJPG_NO_MORE_BLOCKS) goto done;
             if (rc != 0) return SAFIR_JPEG_E_DECODE_BASE - (int)rc;
+            if (!wanted) continue;
 
-            const uint32_t mcu_x = (uint32_t)mx * (uint32_t)info.m_MCUWidth;
             for (size_t i = 0; i < count; ++i) {
                 const SafirJpegTarget *t = &targets[i];
                 const uint32_t x0 = t->rect.x, x1 = (uint32_t)t->rect.x + t->rect.w;

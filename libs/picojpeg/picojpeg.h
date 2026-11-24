@@ -122,6 +122,11 @@ unsigned char pjpeg_decode_init(pjpeg_image_info_t *pInfo, pjpeg_need_bytes_call
 // Not thread safe.
 unsigned char pjpeg_decode_mcu(void);
 
+// safir: while set, pjpeg_decode_mcu() only reads the next MCU's entropy-coded data (needed to
+// reach the MCUs after it) and leaves the MCU buffers unchanged: no dequantisation, IDCT or
+// colour conversion. For MCUs outside the wanted screen region. pjpeg_decode_init() clears it.
+void pjpeg_set_skip_pixels(unsigned char skip);
+
 #ifdef __cplusplus
 }
 #endif

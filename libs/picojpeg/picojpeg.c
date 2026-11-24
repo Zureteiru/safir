@@ -158,6 +158,7 @@ typedef struct HuffTableT
    uint16 mMinCode[16];
    uint16 mMaxCode[16];
    uint8 mValPtr[16];
+   uint16 mLook[256]; // safir: codes of <= 8 bits by their next 8 bits: (length << 8) | value, 0 = longer
 } HuffTable;
 
 // DC - 192
@@ -220,6 +221,7 @@ static pjpeg_need_bytes_callback_t g_pNeedBytesCallback;
 static void *g_pCallback_data;
 static uint8 gCallbackStatus;
 static uint8 gReduce;
+static uint8 gSkipPixels; // safir: see pjpeg_set_skip_pixels()
 //------------------------------------------------------------------------------
 static void fillInBuf(void)
 {
@@ -398,11 +400,41 @@ static PJPG_INLINE int16 huffExtend(uint16 x, uint8 s)
    return ((x < getExtendTest(s)) ? ((int16)x + getExtendOffset(s)) : (int16)x);
 }
 //------------------------------------------------------------------------------
+// safir: drops n (1..8) bits, as getBits2(n) does.
+static PJPG_INLINE void skipBits(uint8 n)
+{
+   if (gBitsLeft < n)
+   {
+      gBitBuf <<= gBitsLeft;
+      gBitBuf |= getOctet(1);
+      gBitBuf <<= (n - gBitsLeft);
+      gBitsLeft = (uint8)(8 - (n - gBitsLeft));
+   }
+   else
+   {
+      gBitsLeft = (uint8)(gBitsLeft - n);
+      gBitBuf <<= n;
+   }
+}
+
 static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal)
 {
    uint8 i = 0;
    uint8 j;
-   uint16 code = getBit();
+   uint16 code;
+
+   // safir: the top 8 bits of gBitBuf are always the next 8 bits, so codes of up to 8 bits
+   // (nearly all of them) are one table look-up instead of a loop over single bits.
+   {
+      const uint16 e = pHuffTable->mLook[gBitBuf >> 8];
+      if (e)
+      {
+         skipBits((uint8)(e >> 8));
+         return (uint8)e;
+      }
+   }
+
+   code = getBit();
 
    // This func only reads a bit at a time, which on modern CPU's is not terribly efficient.
    // But on microcontrollers without strong integer shifting support this seems like a 
@@ -429,12 +461,31 @@ static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pH
    return pHuffVal[j];
 }
 //------------------------------------------------------------------------------
-static void huffCreate(const uint8* pBits, HuffTable* pHuffTable)
+static void huffCreate(const uint8* pBits, HuffTable* pHuffTable, const uint8* pHuffVal)
 {
    uint8 i = 0;
    uint8 j = 0;
 
    uint16 code = 0;
+
+   // safir: the look-up table for codes of up to 8 bits (canonical codes, as below).
+   {
+      uint16 c = 0, k = 0, n, len, m;
+      for (m = 0; m < 256; m++)
+         pHuffTable->mLook[m] = 0;
+      for (len = 1; len <= 8; len++)
+      {
+         for (n = 0; n < pBits[len - 1]; n++, c++, k++)
+         {
+            const uint16 first = (uint16)(c << (8 - len)), span = (uint16)(1u << (8 - len));
+            if (first + span > 256)
+               break; // malformed table: leave the rest to the bit loop
+            for (m = 0; m < span; m++)
+               pHuffTable->mLook[first + m] = (uint16)((len << 8) | pHuffVal[k]);
+         }
+         c <<= 1;
+      }
+   }
       
    for ( ; ; )
    {
@@ -548,7 +599,7 @@ static uint8 readDHTMarker(void)
 
       left = (uint16)(left - totalRead);
 
-      huffCreate(bits, pHuffTable);
+      huffCreate(bits, pHuffTable, pHuffVal);
    }
       
    return 0;
@@ -2155,7 +2206,7 @@ static uint8 decodeNextMCU(void)
 
       compACTab = gCompACTab[componentID];
 
-      if (gReduce)
+      if (gReduce || gSkipPixels)
       {
          // Decode, but throw out the AC coefficients in reduce mode.
          for (k = 1; k < 64; k++)
@@ -2193,7 +2244,8 @@ static uint8 decodeNextMCU(void)
             }
          }
 
-         transformBlockReduce(mcuBlock); 
+         if (!gSkipPixels)
+            transformBlockReduce(mcuBlock); 
       }
       else
       {
@@ -2259,6 +2311,11 @@ static uint8 decodeNextMCU(void)
    return 0;
 }
 //------------------------------------------------------------------------------
+void pjpeg_set_skip_pixels(unsigned char skip)
+{
+   gSkipPixels = skip ? 1 : 0;
+}
+//------------------------------------------------------------------------------
 unsigned char pjpeg_decode_mcu(void)
 {
    uint8 status;
@@ -2298,6 +2355,7 @@ unsigned char pjpeg_decode_init(pjpeg_image_info_t *pInfo, pjpeg_need_bytes_call
    g_pCallback_data = pCallback_data;
    gCallbackStatus = 0;
    gReduce = reduce;
+   gSkipPixels = 0;
     
    status = init();
    if ((status) || (gCallbackStatus))

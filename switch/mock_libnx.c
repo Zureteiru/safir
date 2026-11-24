@@ -157,6 +157,9 @@ void safir_capture_set_jpeg_buffer(void *buf, size_t size) {
 }
 
 static u64 s_caps_ticks = 0, s_decode_ticks = 0;
+static bool s_decode = true;
+
+void safir_capture_set_decode(bool on) { s_decode = on; }
 
 void safir_capture_last_times(u32 *caps_ms, u32 *decode_ms) {
     if (caps_ms) *caps_ms = (u32)(armTicksToNs(s_caps_ticks) / 1000000ULL);
@@ -175,7 +178,7 @@ static Result capture_jpeg(uint8_t *out_gray, SafirRect rect, ViLayerStack stack
     if (R_SUCCEEDED(rc)) {
         bool size_ok = jpeg_size > 0 && jpeg_size <= s_jpeg_buf_size;
         int d = !size_ok ? SAFIR_JPEG_E_ARG
-                : out_gray ? safir_jpeg_crop_gray(s_jpeg_buf, (size_t)jpeg_size, rect, out_gray, NULL, NULL)
+                : out_gray && s_decode ? safir_jpeg_crop_gray(s_jpeg_buf, (size_t)jpeg_size, rect, out_gray, NULL, NULL)
                            : 0; /* JPEG only (cloud OCR): no decode */
         s_decode_ticks += armGetSystemTick() - t1;
         if (d != 0) rc = MAKERESULT(0x1FF, 11); /* JPEG decode failed */

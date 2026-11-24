@@ -28,6 +28,8 @@ Result safir_capture_jpeg_only(void *buf, size_t cap, size_t *out_size);
 /* Where the last safir_capture_crop_grayscale() spent its time: the system screenshot calls and
  * our JPEG decodes, in ms (all attempts and retakes together). */
 void safir_capture_last_times(u32 *caps_ms, u32 *decode_ms);
+/* false: JPEG captures leave out_gray alone (the caller decodes the JPEG itself). Default true. */
+void safir_capture_set_decode(bool on);
 #define capsscCaptureRawImageWithTimeout safir_switch_capture_crop
 
 #ifdef __cplusplus

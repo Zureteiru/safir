@@ -829,8 +829,11 @@ static void run_scan_now_inner(void) {
     size_t lent_bytes = 0;
     void *jpeg_buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent_bytes);
     safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
+    safir_capture_set_decode(false); /* decoded below: once, when the textbox fits the spare memory */
     Result rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
-    const u32 capture_ms = ms_since(scan_t0); /* screenshot + half-resolution decode (+ stale retake) */
+    safir_capture_set_decode(true);
+    const u32 capture_ms = ms_since(scan_t0); /* screenshot (+ stale retake) */
+    bool one_pass = false;
     u32 plan_ms = 0;
 
     /* Two-pass scan while the JPEG still sits in the model's memory: lines are found on the
@@ -862,9 +865,25 @@ static void run_scan_now_inner(void) {
             evlog("scan #%u: screenshot %zu B, fingerprint %08x", (unsigned)s_scan_no, jpeg_size, (unsigned)fp);
         }
         if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
+        size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
+        const u64 plan_t0 = armGetSystemTick();
+        /* Caps:sc JPEGs have no restart markers, so every decode reads the file from the top.
+         * When the textbox fits in the lent memory after the JPEG, it is decoded once at full
+         * resolution and the line finder's half-size frame and the lines are cut from it (the
+         * same bytes as decoding each). Else: half-size decode, then the lines again. */
+        const size_t full_off = (jpeg_size + 63) & ~(size_t)63;
+        const size_t spare = lent_bytes > full_off ? lent_bytes - full_off : 0;
+        if ((size_t)rect.w * rect.h <= spare) {
+            one_pass = true;
+            plan_rc = safir_scan_prepare_full(jpeg, jpeg_size, rect, crop_gray, cap, (uint8_t *)jpeg_buf + full_off,
+                                              spare, &plan);
+        } else if (safir_jpeg_crop_gray(jpeg, jpeg_size, rect, crop_gray, nullptr, nullptr) != 0) {
+            rc = MAKERESULT(0x1FF, 11); /* JPEG decode failed */
+        }
         /* The textbox editor's map, from the full-screen half-resolution frame just decoded (no
          * extra decode: a JPEG pass costs ~80 ms). Scans of a saved textbox skip it. */
-        if (rect.x == 0 && rect.y == 0 && rect.w == 1280 && rect.h == 720 && crop_w == 640 && crop_h == 360) {
+        if (R_SUCCEEDED(rc) && !one_pass && rect.x == 0 && rect.y == 0 && rect.w == 1280 && rect.h == 720 &&
+            crop_w == 640 && crop_h == 360) {
             for (int y = 0; y < 90; ++y)
                 for (int x = 0; x < 160; ++x) {
                     unsigned sum = 0;
@@ -876,13 +895,13 @@ static void run_scan_now_inner(void) {
                 }
             s_scan_thumb_ok = true;
         }
-        size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
-        const u64 plan_t0 = armGetSystemTick();
-        plan_rc = safir_scan_prepare(jpeg, jpeg_size, rect, crop_gray, cap, true, &plan);
-        plan_ms = ms_since(plan_t0); /* line finding + full-resolution decodes */
+        if (R_SUCCEEDED(rc) && !one_pass) plan_rc = safir_scan_prepare(jpeg, jpeg_size, rect, crop_gray, cap, true, &plan);
+        plan_ms = ms_since(plan_t0); /* decodes + line finding */
         /* A plan that failed part-way may have overwritten the half-resolution frame:
          * decode it again now, while the JPEG still exists, for the single-pass fallback. */
-        if (plan_rc != 0) (void)safir_jpeg_crop_gray(jpeg, jpeg_size, rect, crop_gray, nullptr, nullptr);
+        if (R_SUCCEEDED(rc) && plan_rc != 0 &&
+            safir_jpeg_crop_gray(jpeg, jpeg_size, rect, crop_gray, nullptr, nullptr) != 0)
+            rc = MAKERESULT(0x1FF, 11);
     }
     safir_capture_set_jpeg_buffer(nullptr, 0);
     u64 reload_t0 = armGetSystemTick();
@@ -929,9 +948,10 @@ static void run_scan_now_inner(void) {
     s_last_scan_ms = (u32)(armTicksToNs(armGetSystemTick() - scan_t0) / 1000000ULL);
     u32 caps_ms = 0, decode_ms = 0;
     safir_capture_last_times(&caps_ms, &decode_ms);
-    evlog("scan #%u: times ms: capture %u (system screenshot %u, decode %u), lines %u, model reload %u, ocr %u, "
+    evlog("scan #%u: times ms: capture %u (system screenshot %u, decode %u), %s %u, model reload %u, ocr %u, "
           "dictionary %u (%u page reads), total %u",
-          (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)caps_ms, (unsigned)decode_ms, (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
+          (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)caps_ms, (unsigned)decode_ms,
+          one_pass ? "one decode + lines" : "decodes + lines", (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
           (unsigned)dict_ms, (unsigned)pages, (unsigned)s_last_scan_ms);
 
     evlog("scan #%u: %u lines, %u characters (plan %d)", (unsigned)s_scan_no, nlines, total_chars, plan_rc);

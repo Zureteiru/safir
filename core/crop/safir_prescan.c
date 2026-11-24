@@ -48,10 +48,13 @@ int safir_jpeg_thumb8(const uint8_t *jpeg, size_t jpeg_size, SafirRect rect, uin
         const uint32_t row0 = (uint32_t)my * mcu_bh; /* first block row of this MCU row */
         if (row0 >= by1) break;                      /* below the rectangle: stop decoding */
         for (int mx = 0; mx < info.m_MCUSPerRow; ++mx) {
+            const uint32_t col0 = (uint32_t)mx * mcu_bw;
+            const bool wanted = row0 + mcu_bh > by0 && col0 < bx1 && col0 + mcu_bw > bx0;
+            pjpeg_set_skip_pixels(wanted ? 0 : 1); /* outside: read the data, make no pixels */
             rc = pjpeg_decode_mcu();
             if (rc == PJPG_NO_MORE_BLOCKS) goto done;
             if (rc != 0) return SAFIR_JPEG_E_DECODE_BASE - (int)rc;
-            const uint32_t col0 = (uint32_t)mx * mcu_bw;
+            if (!wanted) continue;
             for (uint32_t r = 0; r < mcu_bh; ++r) {
                 const uint32_t by = row0 + r;
                 if (by < by0 || by >= by1) continue;
