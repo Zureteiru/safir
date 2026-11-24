@@ -60,6 +60,11 @@ static const SocketInitConfig kSockCfgs[] = {
 static bool s_open = false;
 static volatile bool s_cancel = false;
 
+/* libtesla closes its sm session after initServices() (tesla.hpp doWithSmSession), so getting
+ * a service later fails with 2001-0114 (invalid handle). Open sm around each service start. */
+static Result sm_open(void) { return smInitialize(); }
+static void sm_close(void) { smExit(); }
+
 void safir_net_cancel(void) { s_cancel = true; }
 
 uint32_t safir_net_open(char *diag, size_t cap) {
@@ -68,6 +73,11 @@ uint32_t safir_net_open(char *diag, size_t cap) {
     s_cancel = false;
     Result rc = 0, first = 0;
     size_t used = 0;
+    const Result smrc = sm_open();
+    if (R_FAILED(smrc)) {
+        snprintf(diag, cap, "sm: %04u-%04u", 2000u + R_MODULE(smrc), R_DESCRIPTION(smrc));
+        return smrc;
+    }
     for (size_t i = 0; i < sizeof(kSockCfgs) / sizeof(kSockCfgs[0]); ++i) {
         rc = socketInitialize(&kSockCfgs[i]);
         if (used < cap) {
@@ -77,15 +87,20 @@ uint32_t safir_net_open(char *diag, size_t cap) {
         }
         if (R_SUCCEEDED(rc)) {
             s_open = true;
+            sm_close();
             return 0;
         }
         if (first == 0) first = rc;
     }
+    sm_close();
     return first; /* the later tries can fail only because the first left a bad state */
 }
 
 int safir_net_wifi(void) {
-    if (R_FAILED(nifmInitialize(NifmServiceType_User))) return -1;
+    if (R_FAILED(sm_open())) return -1;
+    const Result irc = nifmInitialize(NifmServiceType_User);
+    sm_close();
+    if (R_FAILED(irc)) return -1;
     NifmInternetConnectionType type;
     u32 strength = 0;
     NifmInternetConnectionStatus status;
@@ -164,7 +179,10 @@ int safir_net_post(const char *host, uint16_t port, const char *req, size_t req_
 
 static uint32_t local_address(void) {
     uint32_t ip = 0;
-    if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
+    if (R_FAILED(sm_open())) return 0;
+    const Result irc = nifmInitialize(NifmServiceType_User);
+    sm_close();
+    if (R_SUCCEEDED(irc)) {
         u32 raw = 0;
         if (R_SUCCEEDED(nifmGetCurrentIpAddress(&raw)) && raw) ip = ntohl(raw);
         nifmExit();
