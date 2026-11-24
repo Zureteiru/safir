@@ -46,6 +46,7 @@ int safir_jpeg_crop_multi(const uint8_t *jpeg, size_t jpeg_size, const SafirJpeg
     unsigned char rc = pjpeg_decode_init(&info, jpeg_need_bytes, &src, 0);
     if (rc != 0) return SAFIR_JPEG_E_DECODE_BASE - (int)rc;
 
+    pjpeg_set_luma_only(1); /* the crops are greyscale: chroma is read, never converted */
     uint32_t y_end = 0;
     for (size_t i = 0; i < count; ++i) {
         const SafirJpegTarget *t = &targets[i];

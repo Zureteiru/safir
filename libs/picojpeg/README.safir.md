@@ -19,6 +19,9 @@ Speed (2026-11-24), decoded pixels unchanged:
 - `pjpeg_set_skip_pixels()`: while set, `pjpeg_decode_mcu()` reads an MCU's coefficients
   but skips dequantisation, IDCT and colour conversion. Switch screenshots have no restart
   markers, so MCUs above a wanted region must still be read; only their pixels are skipped.
+- `pjpeg_set_luma_only()`: chroma blocks are only read; R, G and B all hold luma. The crops
+  are greyscale, and 0.299/0.587/0.114 of R, G, B is Y except for rounding and clipping
+  of saturated colours (this one changes pixels by that much; OCR test set unchanged).
 
 Built with `-Wno-unused-but-set-variable -Wno-unused-function` (unused progressive
 JPEG fields and an unused `findEOI`).

@@ -222,6 +222,7 @@ static void *g_pCallback_data;
 static uint8 gCallbackStatus;
 static uint8 gReduce;
 static uint8 gSkipPixels; // safir: see pjpeg_set_skip_pixels()
+static uint8 gLumaOnly;   // safir: see pjpeg_set_luma_only()
 //------------------------------------------------------------------------------
 static void fillInBuf(void)
 {
@@ -2206,7 +2207,9 @@ static uint8 decodeNextMCU(void)
 
       compACTab = gCompACTab[componentID];
 
-      if (gReduce || gSkipPixels)
+      const uint8 readOnly = (uint8)(gSkipPixels || (gLumaOnly && componentID != 0));
+
+      if (gReduce || readOnly)
       {
          // Decode, but throw out the AC coefficients in reduce mode.
          for (k = 1; k < 64; k++)
@@ -2244,7 +2247,7 @@ static uint8 decodeNextMCU(void)
             }
          }
 
-         if (!gSkipPixels)
+         if (!readOnly)
             transformBlockReduce(mcuBlock); 
       }
       else
@@ -2316,6 +2319,11 @@ void pjpeg_set_skip_pixels(unsigned char skip)
    gSkipPixels = skip ? 1 : 0;
 }
 //------------------------------------------------------------------------------
+void pjpeg_set_luma_only(unsigned char on)
+{
+   gLumaOnly = on ? 1 : 0;
+}
+//------------------------------------------------------------------------------
 unsigned char pjpeg_decode_mcu(void)
 {
    uint8 status;
@@ -2356,6 +2364,7 @@ unsigned char pjpeg_decode_init(pjpeg_image_info_t *pInfo, pjpeg_need_bytes_call
    gCallbackStatus = 0;
    gReduce = reduce;
    gSkipPixels = 0;
+   gLumaOnly = 0;
     
    status = init();
    if ((status) || (gCallbackStatus))

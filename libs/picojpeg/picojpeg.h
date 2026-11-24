@@ -127,6 +127,10 @@ unsigned char pjpeg_decode_mcu(void);
 // colour conversion. For MCUs outside the wanted screen region. pjpeg_decode_init() clears it.
 void pjpeg_set_skip_pixels(unsigned char skip);
 
+// safir: while set, the chroma blocks are only read, and the MCU buffers hold luma in R, G and
+// B alike (a greyscale picture: R*0.299 + G*0.587 + B*0.114 == Y). pjpeg_decode_init() clears it.
+void pjpeg_set_luma_only(unsigned char on);
+
 #ifdef __cplusplus
 }
 #endif
