@@ -17,18 +17,32 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Small buffers: one AnkiConnect request is a few KB. The transfer memory libnx takes for
- * these is about 40 KB, given back by safir_net_close(). */
-static const SocketInitConfig kSockCfg = {
-    .tcp_tx_buf_size = 0x2000,
-    .tcp_rx_buf_size = 0x2000,
-    .tcp_tx_buf_max_size = 0,
-    .tcp_rx_buf_max_size = 0,
-    .udp_tx_buf_size = 0x400,
-    .udp_rx_buf_size = 0x400,
-    .sb_efficiency = 2,
-    .num_bsd_sessions = 1,
-    .bsd_service_type = BsdServiceType_Auto,
+/* Socket configs, tried in order. One AnkiConnect request is a few KB; the transfer memory
+ * libnx takes (about 120 KB, then 40 KB) is given back by safir_net_close(). The first keeps
+ * libnx's own UDP sizes and session count, in case the service rejects smaller ones. */
+static const SocketInitConfig kSockCfgs[] = {
+    {
+        .tcp_tx_buf_size = 0x4000,
+        .tcp_rx_buf_size = 0x4000,
+        .tcp_tx_buf_max_size = 0,
+        .tcp_rx_buf_max_size = 0,
+        .udp_tx_buf_size = 0x2400,
+        .udp_rx_buf_size = 0xA500,
+        .sb_efficiency = 2,
+        .num_bsd_sessions = 3,
+        .bsd_service_type = BsdServiceType_Auto,
+    },
+    {
+        .tcp_tx_buf_size = 0x2000,
+        .tcp_rx_buf_size = 0x2000,
+        .tcp_tx_buf_max_size = 0,
+        .tcp_rx_buf_max_size = 0,
+        .udp_tx_buf_size = 0x400,
+        .udp_rx_buf_size = 0x400,
+        .sb_efficiency = 2,
+        .num_bsd_sessions = 1,
+        .bsd_service_type = BsdServiceType_Auto,
+    },
 };
 
 static bool s_open = false;
@@ -36,11 +50,36 @@ static volatile bool s_cancel = false;
 
 void safir_net_cancel(void) { s_cancel = true; }
 
-bool safir_net_open(void) {
-    if (s_open) return true;
+uint32_t safir_net_open(char *diag, size_t cap) {
+    if (cap) diag[0] = '\0';
+    if (s_open) return 0;
     s_cancel = false;
-    s_open = R_SUCCEEDED(socketInitialize(&kSockCfg));
-    return s_open;
+    Result rc = 0;
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(kSockCfgs) / sizeof(kSockCfgs[0]); ++i) {
+        rc = socketInitialize(&kSockCfgs[i]);
+        if (used < cap) {
+            const int w = snprintf(diag + used, cap - used, "%sconfig %u: %04u-%04u", used ? ", " : "",
+                                   (unsigned)(i + 1), 2000u + R_MODULE(rc), R_DESCRIPTION(rc));
+            if (w > 0) used += (size_t)w;
+        }
+        if (R_SUCCEEDED(rc)) {
+            s_open = true;
+            return 0;
+        }
+    }
+    return rc;
+}
+
+int safir_net_wifi(void) {
+    if (R_FAILED(nifmInitialize(NifmServiceType_User))) return -1;
+    NifmInternetConnectionType type;
+    u32 strength = 0;
+    NifmInternetConnectionStatus status;
+    const Result rc = nifmGetInternetConnectionStatus(&type, &strength, &status);
+    nifmExit();
+    if (R_FAILED(rc)) return 0; /* fails when there is no connection at all */
+    return status == NifmInternetConnectionStatus_Connected ? 1 : 0;
 }
 
 void safir_net_close(void) {

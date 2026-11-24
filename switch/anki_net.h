@@ -16,7 +16,11 @@
 extern "C" {
 #endif
 
-bool safir_net_open(void);  /* socketInitialize with small buffers */
+/* socketInitialize with small buffers. 0 on success, else the libnx Result; diag gets each
+ * config's result code ("config 1: 2xxx-yyyy, ..."). */
+uint32_t safir_net_open(char *diag, size_t cap);
+/* 1: connected to a network, 0: not, -1: nifm unavailable. */
+int safir_net_wifi(void);
 void safir_net_close(void);
 /* Makes a running scan or post give up soon (on exit). */
 void safir_net_cancel(void);

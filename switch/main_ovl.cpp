@@ -557,7 +557,7 @@ static void choose_ocr_model(size_t later_blocks) {
         if (s_ocr_model_pref == OCR_MODEL_NORMAL || nbytes + kOcrContextBytes + after <= free0) {
             cands[nc++] = { npath, nbytes, "Normal" };
         } else {
-            why = ", Normal skipped: not enough memory (raise the overlay heap to 6 MB or set ocr_model=normal)";
+            why = ", Normal skipped: not enough memory (Small is used)";
         }
     } else if (s_ocr_model_pref != OCR_MODEL_SMALL) {
         why = ", no VOCR6.2_N_w8g2.vocr found";
@@ -599,11 +599,12 @@ static void note_heap_low(const char *when) {
 
 /* Instant scans (config.ini instant_scan=1, Settings "Instant scan"): a background thread
  * polls the screen while the overlay is hidden and runs the scan when new text has settled
- * (include/safir_prescan.h). It owns one long-lived JPEG buffer; foreground scans capture into
- * it too, so they skip re-reading the OCR model from the SD card. Off by default. */
-static const size_t kPrescanJpegBytes = 0x60000; /* 384 KB; caps:sc JPEGs of 720p are smaller */
+ * (include/safir_prescan.h). It has no screenshot buffer of its own (the 4 MB heap has no
+ * room for one): while Safir is hidden nothing reads the OCR model, so each poll captures into
+ * the model's memory (safir_ocr_vocr_lend_weights), and the model is re-read from the SD card
+ * only when new text is scanned. Off by default. */
+static const size_t kPrescanStackBytes = 0x10000;
 static bool s_instant = false;                   /* the setting */
-static void *s_prescan_buf = nullptr;
 static Mutex s_engine_mx;                        /* scan state: UI thread vs. the prescan thread */
 static volatile bool s_pre_fg = true;            /* overlay shown (it starts shown): the thread stands down */
 static volatile bool s_pre_quit = false;
@@ -778,8 +779,7 @@ static void run_scan_now_body(void) {
     }
     if (!acquire_capture_buffers()) {
         set_pill("Not enough memory to scan");
-        snprintf(s_detail, sizeof(s_detail), "%s\nIn Ultrahand, raise the overlay memory (nx-ovlloader heap) to 6 or 8 MB, "
-                 "or set popup_width=576 in sdmc:/config/safir/config.ini.", s_heap_note);
+        snprintf(s_detail, sizeof(s_detail), "%s\nIn Settings (\uE0A2), switch the OCR model to Small or turn off instant scans.", s_heap_note);
         evlog("scan #%u: no memory for the capture block", (unsigned)s_scan_no);
         evlog_hold(false);
         return;
@@ -825,22 +825,11 @@ static void run_scan_now_inner(void) {
         return;
     }
 
-    /* The JPEG goes into the instant-scan buffer when there is one (the model stays loaded),
-     * else into the model's memory, which is re-read right after decoding. */
+    /* The JPEG goes into the model's memory, which is re-read right after decoding. */
     size_t lent_bytes = 0;
-    void *jpeg_buf = nullptr;
-    Result rc = MAKERESULT(0x1FF, 10);
-    if (s_prescan_buf) {
-        safir_capture_set_jpeg_buffer(s_prescan_buf, kPrescanJpegBytes);
-        rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
-        if (R_FAILED(rc)) evlog("scan #%u: capture into the instant-scan buffer failed: %s", (unsigned)s_scan_no,
-                                safir_capture_last_diag());
-    }
-    if (R_FAILED(rc)) {
-        jpeg_buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent_bytes);
-        safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
-        rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
-    }
+    void *jpeg_buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent_bytes);
+    safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
+    Result rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
     const u32 capture_ms = ms_since(scan_t0); /* screenshot + half-resolution decode (+ stale retake) */
     u32 plan_ms = 0;
 
@@ -957,8 +946,10 @@ static u32 prescan_poll(void) {
     u64 pid = 0;
     if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) return 2000; /* no game running */
     refresh_game_region();
-    size_t jpeg_size = 0;
-    Result rc = safir_capture_jpeg_only(s_prescan_buf, kPrescanJpegBytes, &jpeg_size);
+    size_t jpeg_size = 0, lent = 0;
+    void *buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent); /* a no-op when already lent */
+    if (!buf) return 2000;
+    Result rc = safir_capture_jpeg_only(buf, lent, &jpeg_size);
     if (R_FAILED(rc)) {
         if (s_pre_fails++ < 3 || s_pre_fails % 100 == 0)
             evlog("instant scan: capture failed %04u-%04u (%u times)", 2000u + R_MODULE(rc), R_DESCRIPTION(rc),
@@ -966,7 +957,7 @@ static u32 prescan_poll(void) {
         return 1500;
     }
     uint16_t tw = 0, th = 0;
-    int trc = safir_jpeg_thumb8((const uint8_t *)s_prescan_buf, jpeg_size, s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb),
+    int trc = safir_jpeg_thumb8((const uint8_t *)buf, jpeg_size, s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb),
                                 &tw, &th);
     if (trc != 0) {
         evlog("instant scan: thumbnail failed (%d)", trc);
@@ -983,7 +974,8 @@ static u32 prescan_poll(void) {
         s_pre_ready = false;
         evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
               (unsigned)s_pre_polls);
-        run_scan_now_body();
+        run_scan_now_body(); /* captures again and re-reads the model before the OCR */
+        evlog("instant scan: %zu words, model re-read in %u ms", s_scan_words.size(), (unsigned)s_reload_ms);
         safir_prescan_mark_ocr(&s_pre, now_ms()); /* also when no text: do not rescan the same picture */
         s_pre_ready = !s_scan_words.empty();
     }
@@ -993,7 +985,7 @@ static u32 prescan_poll(void) {
 static void prescan_thread(void *) {
     while (!s_pre_quit) {
         u32 wait_ms = 500;
-        if (s_instant && s_prescan_buf && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded) {
+        if (s_instant && s_pre_state && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded) {
             mutexLock(&s_engine_mx);
             if (!s_pre_fg && !s_pre_quit) wait_ms = prescan_poll();
             mutexUnlock(&s_engine_mx);
@@ -1008,20 +1000,14 @@ static bool prescan_enable(char *note, size_t note_cap) {
         snprintf(note, note_cap, "Not available with share_popup_memory=1.");
         return false;
     }
-    if (!s_prescan_buf) {
-        /* Keep room for a scan's capture block after taking the buffer. */
-        if (largest_free_block() < kPrescanJpegBytes + kCaptureBlockBytes + 64 * 1024) {
-            snprintf(note, note_cap, "Not enough memory (%zu KB free). Raise the overlay heap to 6 MB.",
-                     largest_free_block() / 1024);
-            return false;
-        }
-        s_prescan_buf = malloc(kPrescanJpegBytes);
-        if (!s_prescan_buf) {
-            snprintf(note, note_cap, "Not enough memory for instant scans.");
-            return false;
-        }
-    }
     if (!s_pre_state) {
+        /* State + thread stack, and still room for a scan's crop block. */
+        const size_t need = sizeof(PrescanState) + kPrescanStackBytes + kCaptureBlockBytes + 32 * 1024;
+        if (largest_free_block() < need) {
+            snprintf(note, note_cap, "Not enough memory (%zu KB free, needs %zu KB). Try a smaller popup.",
+                     largest_free_block() / 1024, need / 1024);
+            return false;
+        }
         s_pre_state = (PrescanState *)malloc(sizeof(PrescanState));
         if (!s_pre_state) {
             snprintf(note, note_cap, "Not enough memory for instant scans.");
@@ -1032,7 +1018,7 @@ static bool prescan_enable(char *note, size_t note_cap) {
         ueventCreate(&s_pre_wake, true);
         s_pre_quit = false;
         /* 64 KB stack from libnx (stack_mem NULL: it allocates and frees it). */
-        Result rc = threadCreate(&s_pre_thread, prescan_thread, nullptr, nullptr, 0x10000, 0x3B, -2);
+        Result rc = threadCreate(&s_pre_thread, prescan_thread, nullptr, nullptr, kPrescanStackBytes, 0x3B, -2);
         if (R_SUCCEEDED(rc)) rc = threadStart(&s_pre_thread);
         if (R_FAILED(rc)) {
             snprintf(note, note_cap, "Could not start the background thread (%x).", (unsigned)rc);
@@ -1085,8 +1071,18 @@ static int anki_post(const char *host, const char *json, const char **body, size
 }
 
 static void anki_thread(void *) {
-    if (!safir_net_open()) {
-        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: the network did not start.");
+    if (safir_net_wifi() == 0) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: no network. Connect the Switch to Wi-Fi.");
+        s_anki_done = true;
+        return;
+    }
+    char diag[96];
+    const size_t free_kb = largest_free_block() / 1024;
+    const uint32_t nrc = safir_net_open(diag, sizeof(diag));
+    if (nrc != 0) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: network did not start (%04u-%04u)", 2000u + R_MODULE(nrc),
+                 R_DESCRIPTION(nrc));
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki: socketInitialize failed, %zu KB free: %s", free_kb, diag);
         s_anki_done = true;
         return;
     }
@@ -1208,7 +1204,7 @@ static void save_config(const char *combo) {
                "; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).\n"
                "save_scans=%d\n"
                "; 1: instant scans. While Safir is hidden it watches the textbox and reads new text in the\n"
-               "; background, so opening it shows the words at once. Uses 384 KB and some battery.\n"
+               "; background, so opening it shows the words at once. Uses ~110 KB and some battery.\n"
                "instant_scan=%d\n",
             combo, width,
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
@@ -2340,8 +2336,6 @@ public:
         prescan_stop_thread();        /* joined before anything it uses is closed */
         safir_net_cancel();
         anki_join();
-        free(s_prescan_buf);
-        s_prescan_buf = nullptr;
         free(s_pre_state);
         s_pre_state = nullptr;
 
