@@ -190,6 +190,10 @@ bool safir_dict_scan_longest(SafirDict* dict, const SafirTextLine* line, uint16_
 /* Same match as safir_dict_scan_longest, index only: no glossary block is read. */
 bool safir_dict_scan_longest_len(SafirDict* dict, const SafirTextLine* line, uint16_t start_char_idx, uint16_t* matched_chars);
 
+/* Word split of a whole line by frequency cost (cheapest path over every dictionary match).
+ * Writes the start and length of each dictionary word, in order; returns how many. Index only. */
+size_t safir_dict_segment_line(SafirDict* dict, const SafirTextLine* line, uint16_t* starts, uint16_t* lens, size_t max);
+
 /* Every entry matching text at start_char_idx, Yomitan order: longer source text first,
  * then fewer deinflection steps, then more common. Returns how many were written. */
 size_t safir_dict_lookup_all(SafirDict* dict, const SafirTextLine* line, uint16_t start_char_idx,

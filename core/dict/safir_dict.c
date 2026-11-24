@@ -550,11 +550,35 @@ static uint16_t scan_window(const SafirTextLine *line, uint16_t start) {
     return max_scan;
 }
 
-/* Yomitan order: longer source text, then fewer deinflection steps, then more common. */
+/* log2(x) in 1/16 units (x >= 1), linear between powers of two. */
+static uint32_t log2_q4(uint32_t x) {
+    uint32_t msb = 0;
+    while ((x >> (msb + 1)) != 0) ++msb;
+    uint32_t frac = msb >= 4 ? (x >> (msb - 4)) & 15u : (x << (4 - msb)) & 15u;
+    return msb * 16u + frac;
+}
+
+/* Cost of one match, in 1/16 units: log2 of its frequency rank (reading-only keys carry
+ * +32768 in the pack: their own rank is below that), 3 per deinflection step (できない is
+ * 出来る, not する + potential), 0.5 for a match by reading only. Unranked entries cost 16.
+ * Lower is more likely. */
+static uint32_t match_cost(uint16_t freq_rank, uint8_t steps) {
+    uint32_t r = rank_of(freq_rank);
+    uint32_t reading_only = 0;
+    if (r >= 32768u && r < 0x10000u) {
+        r -= 32768u;
+        reading_only = 8;
+    }
+    return log2_q4(r + 1u) + 48u * steps + reading_only;
+}
+
+/* Order: longer source text, then lowest cost. Yomitan puts fewer deinflection steps before
+ * frequency; that put 射手 (いて, rank 29999) before いる + -て (rank 37), and 板 before いた. */
 static bool match_before(const SafirDictMatch *a, const SafirDictMatch *b) {
     if (a->matched_chars != b->matched_chars) return a->matched_chars > b->matched_chars;
-    if (a->steps != b->steps) return a->steps < b->steps;
-    return rank_of(a->freq_rank) < rank_of(b->freq_rank);
+    uint32_t ca = match_cost(a->freq_rank, a->steps), cb = match_cost(b->freq_rank, b->steps);
+    if (ca != cb) return ca < cb;
+    return a->steps < b->steps;
 }
 
 static void sort_matches(SafirDictMatch *m, size_t n) { /* stable insertion sort, n <= 64 */
@@ -658,6 +682,79 @@ bool safir_dict_scan_longest(SafirDict *dict, const SafirTextLine *line, uint16_
     e.pos_mask = m->pos_mask;
     e.freq_rank = m->freq_rank;
     return fill_lookup_result(dict, &e, m->rule, m->matched_chars, m->matched_bytes, out);
+}
+
+/* Frequency-cost segmentation. Every dictionary match on the line is an edge costing
+ * match_cost + 1 (per word), a character no word starts with costs 24; the cheapest path
+ * through the line is the word split. Common short words then beat a rare long reading
+ * match (な|の|か over 七日 read なのか), while kanji compounds stay whole because their
+ * single kanji are rarely common enough. Index only: no glossary block is read. */
+#define SEG_WORD_COST    16u
+#define SEG_UNKNOWN_COST (24u * 16u)
+static uint32_t s_seg_dp[SAFIR_MAX_CHARS_PER_LINE + 1];
+static uint8_t s_seg_len[SAFIR_MAX_CHARS_PER_LINE + 1];  /* edge length ending here */
+static bool s_seg_word[SAFIR_MAX_CHARS_PER_LINE + 1];    /* that edge is a dictionary word */
+
+size_t safir_dict_segment_line(SafirDict *dict, const SafirTextLine *line, uint16_t *starts, uint16_t *lens, size_t max) {
+    if (!dict || !line || !starts || !lens || max == 0 || line->char_count == 0) return 0;
+    const uint16_t n = line->char_count > SAFIR_MAX_CHARS_PER_LINE ? SAFIR_MAX_CHARS_PER_LINE : line->char_count;
+    for (uint16_t i = 0; i <= n; ++i) s_seg_dp[i] = UINT32_MAX;
+    s_seg_dp[0] = 0;
+    for (uint16_t i = 0; i < n; ++i) {
+        if (s_seg_dp[i] == UINT32_MAX) continue;
+        bool any = false;
+        for (uint16_t len = scan_window(line, i); len >= 1; --len) {
+            if (i + len > n) continue;
+            CollectCtx ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.buf = s_matches;
+            ctx.cap = SAFIR_LOOKUP_SCRATCH;
+            collect_len(dict, line, i, len, &ctx);
+            if (ctx.count == 0) continue;
+            any = true;
+            uint32_t best = UINT32_MAX;
+            for (size_t k = 0; k < ctx.count; ++k) {
+                uint32_t c = match_cost(s_matches[k].freq_rank, s_matches[k].steps);
+                if (c < best) best = c;
+            }
+            uint32_t total = s_seg_dp[i] + best + SEG_WORD_COST;
+            if (total < s_seg_dp[i + len]) {
+                s_seg_dp[i + len] = total;
+                s_seg_len[i + len] = (uint8_t)len;
+                s_seg_word[i + len] = true;
+            }
+        }
+        if (!any) {
+            uint32_t total = s_seg_dp[i] + SEG_UNKNOWN_COST;
+            if (total < s_seg_dp[i + 1]) {
+                s_seg_dp[i + 1] = total;
+                s_seg_len[i + 1] = 1;
+                s_seg_word[i + 1] = false;
+            }
+        }
+    }
+    /* Walk back, then reverse into the output. */
+    size_t count = 0;
+    for (uint16_t end = n; end > 0 && s_seg_dp[end] != UINT32_MAX;) {
+        uint16_t len = s_seg_len[end];
+        if (len == 0) break;
+        if (s_seg_word[end]) {
+            if (count >= max) { /* keep the first max words: drop the latest ones collected */
+                memmove(starts, starts + 1, (max - 1) * sizeof(*starts));
+                memmove(lens, lens + 1, (max - 1) * sizeof(*lens));
+                count = max - 1;
+            }
+            starts[count] = (uint16_t)(end - len);
+            lens[count] = len;
+            ++count;
+        }
+        end = (uint16_t)(end - len);
+    }
+    for (size_t a = 0, b = count ? count - 1 : 0; a < b; ++a, --b) {
+        uint16_t t = starts[a]; starts[a] = starts[b]; starts[b] = t;
+        t = lens[a]; lens[a] = lens[b]; lens[b] = t;
+    }
+    return count;
 }
 
 bool safir_dict_scan_longest_len(SafirDict *dict, const SafirTextLine *line, uint16_t start_char_idx, uint16_t *matched_chars) {
