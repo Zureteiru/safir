@@ -19,7 +19,7 @@ extern "C" {
 #define SAFIR_DEFAULT_DIALOGUE_H   210
 
 #define SAFIR_MAX_CHARS_PER_LINE   128
-#define SAFIR_MAX_LINES_PER_BOX      8
+#define SAFIR_MAX_LINES_PER_BOX     16 /* full-screen NVL pages; was 8 */
 
 typedef struct SafirRect {
     uint16_t x;

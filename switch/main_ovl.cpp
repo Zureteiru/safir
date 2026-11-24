@@ -21,6 +21,7 @@ extern "C" {
 #include "games_ini.h"
 #include "safir_text.h"
 #include "safir_prescan.h"
+#include "safir_region_suggest.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,6 +109,10 @@ static bool s_no_text_retried = false;
 
 /* Result of the current scan (~16 KB, off the stack). */
 static SafirOcrResult s_ocr_res;
+/* The last scan's whole screen at 1/8 scale (160x90 grey), for the textbox editor's map. */
+static uint8_t s_scan_thumb[160 * 90];
+static bool s_scan_thumb_ok = false;
+static bool s_region_saved = false; /* the running game has a games.ini textbox */
 
 /* Search order: both data folders, every accepted file name. */
 static const char *s_asset_dirs[] = { "sdmc:/switch/safir/", "sdmc:/safir/" };
@@ -728,6 +733,7 @@ static void set_result_pill(unsigned nlines, const char *prefix, const char *tim
 static void run_scan_now_inner(void);
 
 static void start_scan_after(int frames);
+static void start_scan(void);
 
 static void run_scan_now_body(void);
 
@@ -864,6 +870,11 @@ static void run_scan_now_inner(void) {
             evlog("scan #%u: screenshot %zu B, fingerprint %08x", (unsigned)s_scan_no, jpeg_size, (unsigned)fp);
         }
         if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
+        {
+            uint16_t tw = 0, th = 0;
+            s_scan_thumb_ok = safir_jpeg_thumb8(jpeg, jpeg_size, safir_rect_make(0, 0, 1280, 720), s_scan_thumb,
+                                                sizeof(s_scan_thumb), &tw, &th) == 0 && tw == 160 && th == 90;
+        }
         size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
         const u64 plan_t0 = armGetSystemTick();
         plan_rc = safir_scan_prepare(jpeg, jpeg_size, rect, crop_gray, cap, true, &plan);
@@ -1389,6 +1400,8 @@ static char s_set_note[96] = "";
 
 enum SettingRow {
     SET_GAME,        /* this game's textbox: info */
+    SET_AUTO_BOX,    /* find the textbox on this screen */
+    SET_EDIT_BOX,    /* draw it by hand */
     SET_GAME_RESET,  /* forget this game's textbox */
     SET_INSTANT,
     SET_OCR_MODEL,
@@ -1397,9 +1410,28 @@ enum SettingRow {
     SET_ROWS
 };
 
-static bool game_has_region(void) {
-    SafirRect r;
-    return s_title_id != 0 && safir_games_ini_load(kGamesIniPath, s_title_id, &r);
+static bool game_has_region(void) { return s_title_id != 0 && s_region_saved; }
+
+/* Textbox editor: a map of the last screenshot with the box on it. */
+static bool s_edit = false;
+static SafirRect s_edit_rect;
+static SafirRect s_edit_start; /* Y goes back to this */
+static bool s_suggest_after_scan = false; /* "Find the textbox": scan the full screen, then suggest */
+static u64 s_offered_title = 0;           /* the "textbox found" tip is shown once per game */
+
+static void open_editor(SafirRect r) {
+    s_edit = true;
+    s_edit_rect = r;
+    s_edit_start = r;
+}
+
+static void editor_nudge(int dx, int dy, int dw, int dh) {
+    int x = s_edit_rect.x + dx, y = s_edit_rect.y + dy, w = s_edit_rect.w + dw, h = s_edit_rect.h + dh;
+    w = std::clamp(w, 64, 1280);
+    h = std::clamp(h, 32, 720);
+    x = std::clamp(x, 0, 1280 - w);
+    y = std::clamp(y, 0, 720 - h);
+    s_edit_rect = safir_rect_make((uint16_t)(x & ~1), (uint16_t)(y & ~1), (uint16_t)(w & ~1), (uint16_t)(h & ~1));
 }
 
 static void setting_text(int row, char *label, size_t lcap, char *value, size_t vcap) {
@@ -1415,6 +1447,14 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
                 snprintf(value, vcap, "%u,%u %ux%u", s_scan_rect.x, s_scan_rect.y, s_scan_rect.w, s_scan_rect.h);
             else snprintf(value, vcap, "full screen");
         }
+        break;
+    case SET_AUTO_BOX:
+        snprintf(label, lcap, "Find the textbox on this screen");
+        snprintf(value, vcap, "A");
+        break;
+    case SET_EDIT_BOX:
+        snprintf(label, lcap, "Set the textbox by hand");
+        snprintf(value, vcap, "A");
         break;
     case SET_GAME_RESET:
         snprintf(label, lcap, "Reset this game (full screen again)");
@@ -1446,6 +1486,20 @@ static void setting_change(int row, int dir) {
     const int step = dir == 0 ? 1 : dir;
     s_set_note[0] = '\0';
     switch (row) {
+    case SET_AUTO_BOX:
+        if (dir != 0) return;
+        if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
+        /* A full-screen scan first (the saved box would hide the rest of the screen). */
+        s_suggest_after_scan = true;
+        s_scan_rect = safir_rect_make(0, 0, SAFIR_SCREEN_WIDTH, SAFIR_SCREEN_HEIGHT);
+        s_capture_failures = 0;
+        start_scan();
+        return;
+    case SET_EDIT_BOX:
+        if (dir != 0) return;
+        if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
+        open_editor(game_has_region() ? s_scan_rect : safir_default_dialogue_rect());
+        return;
     case SET_GAME_RESET:
         if (dir != 0) return;
         if (s_title_id != 0 && game_has_region() && safir_games_ini_remove(kGamesIniPath, s_title_id)) {
@@ -1489,7 +1543,9 @@ public:
         s_pop_w = s_pop_h = 0;
         if (s_capture_countdown > 0) return; /* keep the layer empty: it is in the screenshot */
 
-        if (s_settings) {
+        if (s_edit) {
+            draw_editor(r);
+        } else if (s_settings) {
             draw_settings(r);
         } else if (s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size()) {
             draw_popup(r, s_scan_words[s_sel]);
@@ -1527,6 +1583,36 @@ public:
     }
 
 private:
+    /* Textbox editor: the last screenshot at 1/4 scale with the box drawn on it. */
+    void draw_editor(tsl::gfx::Renderer *r) {
+        const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+        if (!move_layer(r, (1280 - W) / 2, 6)) return;
+        r->drawRect(0, 0, W, H, a(kBg));
+        r->drawString("Textbox", false, kPad, 26, kBodyFont, a(kAccent));
+        const s32 mx = (W - 320) / 2, my = 38; /* map: 320x180 = the screen / 4 */
+        if (s_scan_thumb_ok) {
+            for (s32 y = 0; y < 90; ++y)
+                for (s32 x = 0; x < 160; ++x) {
+                    const u8 g = s_scan_thumb[y * 160 + x] >> 4;
+                    r->drawRect(mx + x * 2, my + y * 2, 2, 2, tsl::Color{ g, g, g, 0xF });
+                }
+        } else {
+            r->drawRect(mx, my, 320, 180, a(kStrip));
+        }
+        const s32 bx = mx + s_edit_rect.x / 4, by = my + s_edit_rect.y / 4;
+        const s32 bw = std::max<s32>(2, s_edit_rect.w / 4), bh = std::max<s32>(2, s_edit_rect.h / 4);
+        r->drawRect(bx, by, bw, 2, a(kAccent));
+        r->drawRect(bx, by + bh - 2, bw, 2, a(kAccent));
+        r->drawRect(bx, by, 2, bh, a(kAccent));
+        r->drawRect(bx + bw - 2, by, 2, bh, a(kAccent));
+        char info[96];
+        snprintf(info, sizeof(info), "%u,%u  %ux%u", s_edit_rect.x, s_edit_rect.y, s_edit_rect.w, s_edit_rect.h);
+        r->drawString(info, false, W - kPad - text_w(r, info, kSmallFont), 26, kSmallFont, a(kReading));
+        s32 y = my + 180 + 22;
+        r->drawString("Left stick / \uE07B\uE07C\uE079\uE07A move    Right stick size", false, kPad, y, kSmallFont, a(kGloss));
+        r->drawString("\uE0A0 save    \uE0A3 undo    \uE0A2 full width    \uE0A1 cancel", false, kPad, y + 22, kSmallFont, a(kDim));
+    }
+
     /* Settings list, top centre: one row per setting, the picked row highlighted. */
     void draw_settings(tsl::gfx::Renderer *r) {
         const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
@@ -1745,6 +1831,7 @@ static void refresh_game_region(void) {
     s_region_known = true;
     SafirRect r;
     bool from_ini = tid != 0 && safir_games_ini_load(kGamesIniPath, tid, &r);
+    s_region_saved = from_ini;
     if (!from_ini) {
         /* Default: scan the whole screen (any text box layout, NVL pages). */
         r = safir_rect_make(0, 0, SAFIR_SCREEN_WIDTH, SAFIR_SCREEN_HEIGHT);
@@ -1856,6 +1943,29 @@ public:
                 run_scan_now();
                 s_entries_for = -1;
                 if (!s_scan_words.empty()) select_word(0);
+                if (s_suggest_after_scan && s_capture_failures == 0) {
+                    s_suggest_after_scan = false;
+                    SafirRect sb;
+                    s_settings = true;
+                    s_popup = false;
+                    if (safir_region_suggest(&s_ocr_res, &sb)) {
+                        evlog("textbox found: %u,%u %ux%u", sb.x, sb.y, sb.w, sb.h);
+                        open_editor(sb);
+                        snprintf(s_set_note, sizeof(s_set_note), "Textbox found: A saves it.");
+                    } else {
+                        snprintf(s_set_note, sizeof(s_set_note), "No textbox found here: set it by hand.");
+                    }
+                    s_region_known = false;
+                    refresh_game_region(); /* back to the saved box until A */
+                } else if (!s_region_saved && s_title_id != 0 && s_offered_title != s_title_id && !s_scan_words.empty()) {
+                    SafirRect sb;
+                    if (safir_region_suggest(&s_ocr_res, &sb)) {
+                        s_offered_title = s_title_id;
+                        char prev[sizeof(s_pill)];
+                        snprintf(prev, sizeof(prev), "%s", s_pill);
+                        set_pill("%s  |  Tip: \uE0A2 > Find the textbox", prev);
+                    }
+                }
                 if (s_capture_failures > 0 && s_capture_failures <= kMaxAutoRetries) {
                     char keep[sizeof(s_pill)];
                     copy_utf8_trunc(keep, sizeof(keep), s_pill);
@@ -1897,6 +2007,35 @@ public:
                   (keysDown & HidNpadButton_Y) ? "Y " : "", s_popup ? "open" : "closed", s_capture_countdown);
         if (s_capture_countdown > 0) return !(keysDown & HidNpadButton_B); /* B still closes */
 
+        if (s_edit) {
+            if (keysDown & HidNpadButton_B) { s_edit = false; return true; }
+            if (keysDown & HidNpadButton_A) {
+                if (s_title_id != 0 && safir_games_ini_save(kGamesIniPath, s_title_id, s_edit_rect)) {
+                    s_region_known = false;
+                    refresh_game_region();
+                    s_pre_ready = false;
+                    snprintf(s_set_note, sizeof(s_set_note), "Saved: this game now scans only the textbox.");
+                } else {
+                    snprintf(s_set_note, sizeof(s_set_note), "Could not write games.ini.");
+                }
+                evlog("textbox editor: %s %u,%u %ux%u", s_set_note, s_edit_rect.x, s_edit_rect.y, s_edit_rect.w, s_edit_rect.h);
+                s_edit = false;
+                return true;
+            }
+            if (keysDown & HidNpadButton_Y) s_edit_rect = s_edit_start;
+            if (keysDown & HidNpadButton_X) editor_nudge(-s_edit_rect.x + 16, 0, 1248 - s_edit_rect.w, 0);
+            /* D-pad: 8 px steps. Sticks: proportional, every frame. */
+            int dx = 0, dy = 0;
+            if (keysDown & HidNpadButton_Left) dx -= 8;
+            if (keysDown & HidNpadButton_Right) dx += 8;
+            if (keysDown & HidNpadButton_Up) dy -= 8;
+            if (keysDown & HidNpadButton_Down) dy += 8;
+            dx += joyStickPosLeft.x / 4096;
+            dy -= joyStickPosLeft.y / 4096;
+            const int dw = joyStickPosRight.x / 4096, dh = -joyStickPosRight.y / 4096;
+            if (dx || dy || dw || dh) editor_nudge(dx, dy, dw, dh);
+            return true;
+        }
         if (s_settings) {
             if (keysDown & (HidNpadButton_B | HidNpadButton_X)) { s_settings = false; return true; }
             if (keysDown & HidNpadButton_AnyDown) s_set_row = (s_set_row + 1) % SET_ROWS;
