@@ -862,10 +862,19 @@ static void run_scan_now_inner(void) {
             evlog("scan #%u: screenshot %zu B, fingerprint %08x", (unsigned)s_scan_no, jpeg_size, (unsigned)fp);
         }
         if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
-        {
-            uint16_t tw = 0, th = 0;
-            s_scan_thumb_ok = safir_jpeg_thumb8(jpeg, jpeg_size, safir_rect_make(0, 0, 1280, 720), s_scan_thumb,
-                                                sizeof(s_scan_thumb), &tw, &th) == 0 && tw == 160 && th == 90;
+        /* The textbox editor's map, from the full-screen half-resolution frame just decoded (no
+         * extra decode: a JPEG pass costs ~80 ms). Scans of a saved textbox skip it. */
+        if (rect.x == 0 && rect.y == 0 && rect.w == 1280 && rect.h == 720 && crop_w == 640 && crop_h == 360) {
+            for (int y = 0; y < 90; ++y)
+                for (int x = 0; x < 160; ++x) {
+                    unsigned sum = 0;
+                    for (int dy = 0; dy < 4; ++dy) {
+                        const uint8_t *row = crop_gray + (size_t)(y * 4 + dy) * 640 + x * 4;
+                        sum += row[0] + row[1] + row[2] + row[3];
+                    }
+                    s_scan_thumb[y * 160 + x] = (uint8_t)(sum / 16);
+                }
+            s_scan_thumb_ok = true;
         }
         size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
         const u64 plan_t0 = armGetSystemTick();
@@ -918,8 +927,11 @@ static void run_scan_now_inner(void) {
     const u32 dict_ms = ms_since(dict_t0);
     const uint32_t pages = safir_dict_page_reads(&s_switch_dict) - pages0;
     s_last_scan_ms = (u32)(armTicksToNs(armGetSystemTick() - scan_t0) / 1000000ULL);
-    evlog("scan #%u: times ms: capture %u, lines %u, model reload %u, ocr %u, dictionary %u (%u page reads), total %u",
-          (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
+    u32 caps_ms = 0, decode_ms = 0;
+    safir_capture_last_times(&caps_ms, &decode_ms);
+    evlog("scan #%u: times ms: capture %u (system screenshot %u, decode %u), lines %u, model reload %u, ocr %u, "
+          "dictionary %u (%u page reads), total %u",
+          (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)caps_ms, (unsigned)decode_ms, (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
           (unsigned)dict_ms, (unsigned)pages, (unsigned)s_last_scan_ms);
 
     evlog("scan #%u: %u lines, %u characters (plan %d)", (unsigned)s_scan_no, nlines, total_chars, plan_rc);
@@ -1591,6 +1603,24 @@ static SafirRect s_edit_start; /* Y goes back to this */
 static bool s_suggest_after_scan = false; /* "Find the textbox": scan the full screen, then suggest */
 static u64 s_offered_title = 0;           /* the "textbox found" tip is shown once per game */
 
+/* The editor's map when the last scan was not of the full screen: a fresh screenshot at 1/8
+ * scale, captured into the model's memory like a scan. */
+static void refresh_editor_thumb(void) {
+    if (R_FAILED(s_rc_capssc) || !s_ocr_loaded) return;
+    size_t lent = 0, jpeg_size = 0;
+    void *buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent);
+    if (!buf) return;
+    const u64 t0 = armGetSystemTick();
+    const Result rc = safir_capture_jpeg_only(buf, lent, &jpeg_size);
+    if (R_SUCCEEDED(rc)) {
+        uint16_t tw = 0, th = 0;
+        s_scan_thumb_ok = safir_jpeg_thumb8((const uint8_t *)buf, jpeg_size, safir_rect_make(0, 0, 1280, 720),
+                                            s_scan_thumb, sizeof(s_scan_thumb), &tw, &th) == 0 && tw == 160 && th == 90;
+    }
+    if (!safir_ocr_vocr_restore_weights(s_switch_ocr)) evlog("editor: OCR model could not be re-read");
+    evlog("editor: map screenshot %04u-%04u in %u ms", 2000u + R_MODULE(rc), R_DESCRIPTION(rc), (unsigned)ms_since(t0));
+}
+
 static void open_editor(SafirRect r) {
     s_edit = true;
     s_edit_rect = r;
@@ -1674,6 +1704,7 @@ static void setting_change(int row, int dir) {
     case SET_EDIT_BOX:
         if (dir != 0) return;
         if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
+        refresh_editor_thumb();
         open_editor(game_has_region() ? s_scan_rect : safir_default_dialogue_rect());
         return;
     case SET_GAME_RESET:

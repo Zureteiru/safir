@@ -25,6 +25,9 @@ bool safir_capture_last_jpeg(const uint8_t **data, size_t *size);
 const char *safir_capture_stale_note(void);
 /* Instant scans: a JPEG screenshot only (no decode, no stale-retake bookkeeping). */
 Result safir_capture_jpeg_only(void *buf, size_t cap, size_t *out_size);
+/* Where the last safir_capture_crop_grayscale() spent its time: the system screenshot calls and
+ * our JPEG decodes, in ms (all attempts and retakes together). */
+void safir_capture_last_times(u32 *caps_ms, u32 *decode_ms);
 #define capsscCaptureRawImageWithTimeout safir_switch_capture_crop
 
 #ifdef __cplusplus
