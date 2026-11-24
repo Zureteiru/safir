@@ -96,7 +96,14 @@ static const int kBlankFramesBeforeCapture = 4;
  * opening. Failed captures are retried automatically, with a growing delay. */
 static const int kFramesBeforeFirstCapture = 8;
 static int s_capture_failures = 0;
-static const int kMaxAutoRetries = 2;
+/* Testers (Persona 5) had to close and reopen the overlay many times before a scan worked.
+ * Failed captures are now retried here instead, frame-counted in update(): 4, 8, 15, 30, 30, 30
+ * frames (about 1.9 s in all). An on-open scan that finds no text is retried once as well. */
+static const int kMaxAutoRetries = 6;
+static const int kRetryFrames[kMaxAutoRetries] = {4, 8, 15, 30, 30, 30};
+static bool s_no_text = false;        /* the last scan captured fine but read no text */
+static bool s_scan_is_on_show = false; /* the running scan was started by opening the overlay */
+static bool s_no_text_retried = false;
 
 /* Result of the current scan (~16 KB, off the stack). */
 static SafirOcrResult s_ocr_res;
@@ -644,14 +651,16 @@ static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nline
             memcpy(s_line_box[s_line_box_n++], lb, sizeof(lb));
         }
         if (!s_dict_loaded) continue;
-        /* Yomitan-style scan: longest match (with deinflection) at each position; a
-         * position without a match (punctuation, names, OCR noise) is skipped. */
-        for (uint16_t i = 0; i < tl->char_count && s_scan_words.size() < kMaxScanWords;) {
-            /* Index only: the entry itself (a 16 KB block read and inflate) is fetched when a
-             * word is selected (load_entries), not for every word of the scan. */
-            uint16_t m = 0;
-            bool hit = safir_dict_scan_longest_len(&s_switch_dict, tl, i, &m) && m > 0;
-            if (!hit) { ++i; continue; }
+        /* Frequency-cost word split of the whole line (safir_dict_segment_line): kana grammar
+         * splits into its common words (な|の|か) instead of a rare long reading match (七日).
+         * Characters no word covers (punctuation, names, OCR noise) are skipped. Index only:
+         * the entry itself is read when a word is selected (load_entries). */
+        static uint16_t seg_start[SAFIR_MAX_CHARS_PER_LINE], seg_len[SAFIR_MAX_CHARS_PER_LINE];
+        const size_t nseg = safir_dict_segment_line(&s_switch_dict, tl, seg_start, seg_len, SAFIR_MAX_CHARS_PER_LINE);
+        for (size_t s = 0; s < nseg && s_scan_words.size() < kMaxScanWords; ++s) {
+            const uint16_t i = seg_start[s];
+            uint16_t m = seg_len[s];
+            if (i >= tl->char_count || m == 0) continue;
             if (m > tl->char_count - i) m = (uint16_t)(tl->char_count - i);
             SafirTextLine piece;
             memset(&piece, 0, sizeof(piece));
@@ -668,7 +677,6 @@ static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nline
                 w.y1 = std::max<s32>(w.y1, b.y + b.h);
             }
             s_scan_words.push_back(std::move(w));
-            i = (uint16_t)(i + m);
         }
     }
 
@@ -723,6 +731,7 @@ static void run_scan_now_body(void) {
     load_assets_if_needed();
     release_scan_state();
     s_detail[0] = '\0';
+    s_no_text = false;
     ++s_scan_no;
     evlog_hold(true);
     evlog("scan #%u: capture starts (local)", (unsigned)s_scan_no);
@@ -833,12 +842,15 @@ static void run_scan_now_inner(void) {
     s_reload_ms = (u32)(armTicksToNs(armGetSystemTick() - reload_t0) / 1000000ULL);
     if (R_FAILED(rc)) {
         s_capture_failures++;
+        evlog("scan #%u: capture failed (try %d) after %u ms: %s", (unsigned)s_scan_no, s_capture_failures,
+              (unsigned)capture_ms, safir_capture_last_diag());
         /* Every attempt's code (JPEG on two layer stacks, then raw), not just the last. */
         set_pill("Capture failed: %s", safir_capture_last_diag());
         snprintf(s_detail, sizeof(s_detail), "Capture failed (try %d): %s\n%s\n%s\n%s\nY retries.", s_capture_failures,
                  safir_capture_last_diag(), s_heap_note, s_res_note, s_region_status);
         return;
     }
+    evlog("scan #%u: capture %s after %d failed tries", (unsigned)s_scan_no, safir_capture_last_diag(), s_capture_failures);
     s_capture_failures = 0;
 
     SafirOcrResult &ocr_res = s_ocr_res; /* one 16 KB buffer in .bss */
@@ -867,7 +879,9 @@ static void run_scan_now_inner(void) {
           (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
           (unsigned)dict_ms, (unsigned)pages, (unsigned)s_last_scan_ms);
 
+    evlog("scan #%u: %u lines, %u characters (plan %d)", (unsigned)s_scan_no, nlines, total_chars, plan_rc);
     if (total_chars == 0) {
+        s_no_text = true;
         if (plan_rc != 0) dump_debug_capture(crop_gray, crop_w, crop_h); /* else see debug_scan.txt */
         set_pill("No text found (%u ms)", (unsigned)s_last_scan_ms);
         snprintf(s_detail, sizeof(s_detail), "%s\n%s\nSaved %s in sdmc:/switch/safir/", safir_ocr_vocr_last_error(),
@@ -1009,6 +1023,10 @@ static void load_entries(int word) {
     static SafirDictMatch matches[kMaxEntries];
     static char gloss[1536];
     size_t n = safir_dict_lookup_all(&s_switch_dict, &line, w.char_start, matches, kMaxEntries);
+    /* Entries as long as the word the line split chose come first (stable: their own order
+     * is by cost), so the top entry is the word that is highlighted. */
+    std::stable_partition(matches, matches + n,
+                          [&](const SafirDictMatch &m) { return m.matched_chars == w.char_count; });
     for (size_t i = 0; i < n; ++i) {
         char hw[64], rd[64];
         if (!safir_dict_read_entry(&s_switch_dict, &matches[i], hw, sizeof(hw), rd, sizeof(rd), gloss, sizeof(gloss)))
@@ -1502,6 +1520,8 @@ public:
             s_scan_on_show = false;
             s_capture_failures = 0;
             s_capture_countdown = 0; /* a countdown left from before the close must not block it */
+            s_scan_is_on_show = true;
+            s_no_text_retried = false;
             start_scan_after(kFramesBeforeFirstCapture);
         }
         if (s_capture_countdown > 0) {
@@ -1515,8 +1535,20 @@ public:
                 if (s_capture_failures > 0 && s_capture_failures <= kMaxAutoRetries) {
                     char keep[sizeof(s_pill)];
                     copy_utf8_trunc(keep, sizeof(keep), s_pill);
-                    start_scan_after(30 * s_capture_failures); /* 0.5 s, then 1 s */
+                    const int wait = kRetryFrames[s_capture_failures - 1];
+                    evlog("capture retry %d of %d in %d frames", s_capture_failures, kMaxAutoRetries, wait);
+                    start_scan_after(wait);
                     copy_utf8_trunc(s_pill, sizeof(s_pill), keep); /* keep the codes visible */
+                } else if (s_no_text && s_scan_is_on_show && !s_no_text_retried) {
+                    /* Opening during a screen transition can catch a frame with no text yet. */
+                    s_no_text_retried = true;
+                    char keep[sizeof(s_pill)];
+                    copy_utf8_trunc(keep, sizeof(keep), s_pill);
+                    evlog("no text on open: one retry in 15 frames");
+                    start_scan_after(15);
+                    copy_utf8_trunc(s_pill, sizeof(s_pill), keep);
+                } else {
+                    s_scan_is_on_show = false;
                 }
             }
         }
