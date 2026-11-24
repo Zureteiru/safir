@@ -1101,7 +1101,17 @@ static char s_anki_front[512], s_anki_back[4096];
 static char s_anki_req[6144], s_anki_http[8192], s_anki_resp[4096];
 static char s_anki_found[8][16];
 static int s_anki_found_n = 0;
-enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_SCAN };
+enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_SCAN, ANKI_LISTS, ANKI_FIELDS };
+/* Decks, note types and the note type's fields from AnkiConnect, for the Settings rows (there
+ * is no keyboard in the overlay). Written by the Anki thread, read when no job runs. -1: not
+ * loaded. */
+static char s_anki_decks[16][64];
+static int s_anki_decks_n = -1;
+static char s_anki_models[16][64];
+static int s_anki_models_n = -1;
+static char s_anki_fields[8][64];
+static int s_anki_fields_n = -1;
+static char s_anki_job_model[64];
 static AnkiJob s_anki_job = ANKI_IDLE;
 static Thread s_anki_thread;
 static bool s_anki_thread_live = false;
@@ -1144,6 +1154,39 @@ static void anki_thread(void *) {
     if (s_anki_job == ANKI_SEND) {
         const int st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
         safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+    } else if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) {
+        static char req[256];
+        int st = 0;
+        if (s_anki_job == ANKI_LISTS) {
+            s_anki_decks_n = s_anki_models_n = -1;
+            if (safir_anki_list_request(&s_anki, "deckNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+                s_anki_decks_n = safir_anki_parse_names(st, body, blen, s_anki_decks, 16);
+            }
+            if (s_anki_decks_n >= 0 && safir_anki_list_request(&s_anki, "modelNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+                s_anki_models_n = safir_anki_parse_names(st, body, blen, s_anki_models, 16);
+            }
+        }
+        s_anki_fields_n = -1;
+        if ((s_anki_job == ANKI_FIELDS || s_anki_models_n >= 0) &&
+            safir_anki_list_request(&s_anki, "modelFieldNames", s_anki_job_model, req, sizeof(req))) {
+            st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
+            s_anki_fields_n = safir_anki_parse_names(st, body, blen, s_anki_fields, 8);
+        }
+        if (st == 0)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "No answer from Anki at %s. Is Anki open?", s_anki_job_host);
+        else if (s_anki_job == ANKI_LISTS && (s_anki_decks_n < 0 || s_anki_models_n < 0))
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki did not list its decks (HTTP %d). Wrong key?", st);
+        else if (s_anki_fields_n < 2)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Note type \"%s\" needs two fields.", s_anki_job_model);
+        else if (s_anki_job == ANKI_LISTS)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: %d decks, %d note types. \uE07B\uE07C picks.", s_anki_decks_n,
+                     s_anki_models_n);
+        else
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Fields: %s / %s", s_anki_fields[0], s_anki_fields[1]);
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki lists: decks %d, note types %d, fields of \"%s\" %d (HTTP %d)",
+                 s_anki_decks_n, s_anki_models_n, s_anki_job_model, s_anki_fields_n, st);
     } else {
         static char open[16][16];
         uint32_t me = 0;
@@ -1188,6 +1231,7 @@ static bool anki_start(AnkiJob job) {
     s_anki_done = false;
     s_anki_log[0] = '\0';
     snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
+    snprintf(s_anki_job_model, sizeof(s_anki_job_model), "%s", s_anki.model);
     Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
     if (R_FAILED(rc)) {
         s_anki_job = ANKI_IDLE;
@@ -1211,6 +1255,14 @@ static bool anki_poll(char *note, size_t note_cap) {
     s_anki_job = ANKI_IDLE;
     if (s_anki_log[0]) evlog("%s", s_anki_log);
     evlog("anki: %s", s_anki_msg);
+    if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
+        strcmp(s_anki_job_model, s_anki.model) == 0) {
+        /* The card goes into the note type's first two fields (Front/Back, or their names in a
+         * localised Anki). */
+        snprintf(s_anki.front, sizeof(s_anki.front), "%s", s_anki_fields[0]);
+        snprintf(s_anki.back, sizeof(s_anki.back), "%s", s_anki_fields[1]);
+        save_config(s_scan_combo_name);
+    }
     if (job == ANKI_SCAN && s_anki_found_n > 0) {
         bool keep = false;
         for (int i = 0; i < s_anki_found_n; ++i) keep |= strcmp(s_anki_found[i], s_anki.host) == 0;
@@ -1612,6 +1664,8 @@ enum SettingRow {
     SET_TOUCH_SCAN,
     SET_SAVE_SCANS,
     SET_ANKI,        /* the PC with AnkiConnect */
+    SET_ANKI_DECK,   /* picked from Anki's own list */
+    SET_ANKI_MODEL,  /* note type; its first two fields get the card */
     SET_ROWS
 };
 
@@ -1703,6 +1757,15 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Anki PC (A: find)");
         snprintf(value, vcap, "%s", s_anki_job == ANKI_SCAN ? "searching..." : s_anki.host[0] ? s_anki.host : "not set");
         break;
+    case SET_ANKI_DECK:
+        snprintf(label, lcap, "%s", s_anki_decks_n > 0 ? "Anki deck (\uE07B\uE07C)" : "Anki deck (A: load list)");
+        snprintf(value, vcap, "%s", s_anki_job == ANKI_LISTS ? "loading..." : s_anki.deck);
+        break;
+    case SET_ANKI_MODEL:
+        snprintf(label, lcap, "%s", s_anki_models_n > 0 ? "Note type (\uE07B\uE07C)" : "Note type (A: load list)");
+        if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) snprintf(value, vcap, "loading...");
+        else snprintf(value, vcap, "%s: %s / %s", s_anki.model, s_anki.front, s_anki.back);
+        break;
     default:
         label[0] = '\0';
     }
@@ -1766,6 +1829,32 @@ static void setting_change(int row, int dir) {
             snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[cur]);
         }
         break;
+    case SET_ANKI_DECK:
+    case SET_ANKI_MODEL: {
+        if (s_anki_job != ANKI_IDLE) return;
+        if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Find the Anki PC first (row above)."); return; }
+        const bool deck = row == SET_ANKI_DECK;
+        const int n = deck ? s_anki_decks_n : s_anki_models_n;
+        if (dir == 0 || n <= 0) { /* load (or reload) the lists */
+            if (anki_start(ANKI_LISTS)) snprintf(s_set_note, sizeof(s_set_note), "Asking Anki for its decks...");
+            return;
+        }
+        char (*list)[64] = deck ? s_anki_decks : s_anki_models;
+        char *cur = deck ? s_anki.deck : s_anki.model;
+        const size_t cap = deck ? sizeof(s_anki.deck) : sizeof(s_anki.model);
+        int at = -1;
+        for (int i = 0; i < n; ++i)
+            if (strcmp(list[i], cur) == 0) at = i;
+        /* Next name that fits the setting (a name too long for it is skipped). */
+        for (int k = 0; k < n; ++k) {
+            at = at < 0 ? (dir > 0 ? 0 : n - 1) : (at + dir + n) % n;
+            if (strlen(list[at]) < cap) break;
+        }
+        if (strlen(list[at]) >= cap) return;
+        snprintf(cur, cap, "%s", list[at]);
+        if (!deck && anki_start(ANKI_FIELDS)) snprintf(s_set_note, sizeof(s_set_note), "Reading the fields of %s...", cur);
+        break;
+    }
     default: return;
     }
     save_config(s_scan_combo_name);

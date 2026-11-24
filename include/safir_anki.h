@@ -57,6 +57,15 @@ const char *safir_anki_reply_message(int status, const char *body, size_t len, c
  * -1 when it is not AnkiConnect. */
 int safir_anki_version_of(int status, const char *body, size_t len);
 
+/* {"action":<action>,"version":6[,"key"][,"params":{"modelName":<model>}]}: deckNames,
+ * modelNames (model NULL) or modelFieldNames (model set). 0 when it does not fit. */
+size_t safir_anki_list_request(const SafirAnkiSettings *s, const char *action, const char *model, char *out,
+                               size_t cap);
+
+/* The strings of a reply's "result" array (JSON escapes decoded to UTF-8), up to max; names
+ * of 64 bytes or more are left out. -1 when the reply is not a list (error, not HTTP 200). */
+int safir_anki_parse_names(int status, const char *body, size_t len, char (*names)[64], int max);
+
 #ifdef __cplusplus
 }
 #endif

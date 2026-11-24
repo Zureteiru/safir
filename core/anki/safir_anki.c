@@ -311,3 +311,110 @@ int safir_anki_version_of(int status, const char *body, size_t len) {
     const size_t k = error_values(body, len, errs, nul, 2);
     return (k >= 1 && !nul[k - 1]) ? -2 : -1;
 }
+
+size_t safir_anki_list_request(const SafirAnkiSettings *s, const char *action, const char *model, char *out,
+                               size_t cap) {
+    Buf r;
+    buf_init(&r, out, cap);
+    put(&r, "{");
+    field(&r, "action", action);
+    put(&r, ",\"version\":6");
+    if (s && s->key[0]) {
+        put(&r, ",");
+        field(&r, "key", s->key);
+    }
+    if (model) {
+        put(&r, ",\"params\":{");
+        field(&r, "modelName", model);
+        put(&r, "}");
+    }
+    put(&r, "}");
+    return r.full ? 0 : r.len;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Four hex digits at s (n bytes left), or -1. */
+static long hex4(const char *s, size_t n) {
+    if (n < 4) return -1;
+    long v = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int h = hex_val(s[i]);
+        if (h < 0) return -1;
+        v = v * 16 + h;
+    }
+    return v;
+}
+
+int safir_anki_parse_names(int status, const char *body, size_t len, char (*names)[64], int max) {
+    if (status != 200 || !body) return -1;
+    static const char kKey[] = "\"result\"";
+    const char *p = NULL;
+    for (size_t i = 0; i + sizeof(kKey) - 1 <= len; ++i)
+        if (memcmp(body + i, kKey, sizeof(kKey) - 1) == 0) { p = body + i + sizeof(kKey) - 1; break; }
+    if (!p) return -1;
+    const char *end = body + len;
+    while (p < end && (*p == ' ' || *p == ':' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    if (p >= end || *p != '[') return -1; /* null: an error reply */
+    ++p;
+    int count = 0;
+    for (;;) {
+        while (p < end && (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+        if (p >= end) return -1;
+        if (*p == ']') return count;
+        if (*p != '"') return -1;
+        ++p;
+        char tmp[64];
+        size_t k = 0;
+        bool fits = true;
+        while (p < end && *p != '"') {
+            char enc[4];
+            size_t m = 1;
+            enc[0] = *p;
+            if (*p == '\\') {
+                if (p + 1 >= end) return -1;
+                const char e = p[1];
+                p += 2;
+                switch (e) {
+                case 'n': enc[0] = '\n'; break;
+                case 't': enc[0] = '\t'; break;
+                case 'r': enc[0] = '\r'; break;
+                case 'b': enc[0] = '\b'; break;
+                case 'f': enc[0] = '\f'; break;
+                case 'u': {
+                    long cp = hex4(p, (size_t)(end - p));
+                    if (cp < 0) return -1;
+                    p += 4;
+                    if (cp >= 0xD800 && cp < 0xDC00 && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                        const long lo = hex4(p + 2, (size_t)(end - p - 2));
+                        if (lo >= 0xDC00 && lo < 0xE000) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            p += 6;
+                        }
+                    }
+                    m = utf8_enc((uint32_t)cp, enc);
+                    break;
+                }
+                default: enc[0] = e; break; /* quote, backslash, slash */
+                }
+            } else {
+                ++p;
+            }
+            if (k + m < sizeof(tmp)) {
+                memcpy(tmp + k, enc, m);
+                k += m;
+            } else {
+                fits = false; /* longer than a name slot: left out, never cut */
+            }
+        }
+        if (p >= end) return -1;
+        ++p; /* closing quote */
+        tmp[k] = '\0';
+        if (fits && count < max) memcpy(names[count++], tmp, k + 1);
+    }
+}
