@@ -1371,6 +1371,23 @@ static void snap_char_edges(SafirTextLine *tl, const uint8_t *gray, uint16_t cro
     }
 }
 
+/* How far a cell grid has drifted from the glyphs: the median distance between the grid's
+ * inner character boundaries and the snapped ones, in hundredths of a cell. On fixed-pitch
+ * text the two agree except at a few glyphs with gaps inside (…, ？, い), which the median
+ * ignores; on a proportional font the grid walks off the glyphs along the line. */
+static unsigned grid_drift(const SafirRect *grid, const SafirRect *snapped, unsigned n) {
+    if (n < 3) return 0;
+    unsigned d[SAFIR_MAX_CHARS_PER_LINE];
+    unsigned m = 0;
+    for (unsigned i = 1; i < n; ++i)
+        d[m++] = (unsigned)abs((int)grid[i].x - (int)snapped[i].x);
+    for (unsigned a = 1; a < m; ++a) /* insertion sort, m < 128 */
+        for (unsigned b = a; b > 0 && d[b - 1] > d[b]; --b) { unsigned t = d[b]; d[b] = d[b - 1]; d[b - 1] = t; }
+    unsigned widest = 1; /* a full cell: the widest grid box (half-width cells are half as wide) */
+    for (unsigned i = 0; i < n; ++i) if (grid[i].w > widest) widest = grid[i].w;
+    return d[m / 2] * 100u / widest;
+}
+
 /* Turns the greedy CTC path into per-character boxes. Each emitted character is a run
  * of identical non-blank frames; its box spans the midpoints to its neighbours' runs. */
 static void emit_char_boxes(const SafirVocrContext *ctx, SafirTextLine *tl, const uint16_t *best,
@@ -1576,8 +1593,26 @@ static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, u
     tl->char_count = 0;
     tl->dhash = out_result->dhash;
     emit_char_boxes(ctx, tl, best, frames, rw, L, crop_w, crop_h, screen_region, conf);
-    if (!cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region))
+    /* Two layouts: a fixed-pitch cell grid (most VN text) and the CTC boxes snapped to the ink
+     * gaps. The grid is kept unless it drifts from the snapped boxes by over a quarter cell
+     * (a proportional font: the grid ends up a character off by the line's end). Static:
+     * under the engine lock, like the rest of the scan scratch. */
+    static SafirRect ctc_boxes[SAFIR_MAX_CHARS_PER_LINE], grid_boxes[SAFIR_MAX_CHARS_PER_LINE];
+    for (uint16_t i = 0; i < tl->char_count; ++i) ctc_boxes[i] = tl->chars[i].screen_box;
+    if (cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region)) {
+        for (uint16_t i = 0; i < tl->char_count; ++i) {
+            grid_boxes[i] = tl->chars[i].screen_box;
+            tl->chars[i].screen_box = ctc_boxes[i];
+        }
+        snap_char_edges(tl, gray_crop, crop_w, L, crop_h, screen_region); /* tl: snapped boxes */
+        for (uint16_t i = 0; i < tl->char_count; ++i) ctc_boxes[i] = tl->chars[i].screen_box;
+        const unsigned drift = grid_drift(grid_boxes, ctc_boxes, tl->char_count);
+        if (s_scan_debug) fprintf(stderr, "  boxes: grid drift %u%% of a cell%s\n", drift, drift > 25 ? ": snapped" : "");
+        if (drift <= 25)
+            for (uint16_t i = 0; i < tl->char_count; ++i) tl->chars[i].screen_box = grid_boxes[i];
+    } else {
         snap_char_edges(tl, gray_crop, crop_w, L, crop_h, screen_region);
+    }
     /* Dialogue reads at mean CTC confidence >= 0.96 on the fixtures; background art that
      * happens to look like two kana scores ~0.4. */
     /* Junk from HUD digits and art is short ("のウ1り" from "221/221" at 0.745); real short
