@@ -46,6 +46,12 @@ typedef struct SafirPrescan {
     uint32_t last_diff_to_prev;     /* cells changed between the last two polls */
     uint64_t last_poll_ms, last_ocr_ms, last_change_ms;
     uint8_t stable_polls;           /* polls in a row that matched the one before */
+    /* Where the cached scan found text (thumbnail cells, end exclusive). When set, changes are
+     * only counted there: an animated background beside the textbox does not keep the picture
+     * "moving" or make the cached scan look stale. */
+    uint16_t mx0, my0, mx1, my1;
+    bool have_mask;
+    uint64_t differs_since_ms;      /* first poll that differed from the cached scan (0: none) */
 } SafirPrescan;
 
 void safir_prescan_reset(SafirPrescan *p);
@@ -54,9 +60,14 @@ void safir_prescan_reset(SafirPrescan *p);
 uint32_t safir_prescan_change_cells(size_t n);
 
 /* Feeds one poll's thumbnail. Returns RUN_OCR when the picture differs from the cached scan's,
- * has stopped changing, and the last OCR is at least min_gap_ms old. */
+ * has stopped changing (or kept changing for SAFIR_PRESCAN_SETTLE_MS: an animated screen),
+ * and the last OCR is at least min_gap_ms old. */
+#define SAFIR_PRESCAN_SETTLE_MS 1200u
 SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uint16_t w, uint16_t h, uint64_t now_ms,
                                       uint32_t min_gap_ms);
+
+/* The text area of the cached scan, in thumbnail cells (x1 <= x0: none, watch everything). */
+void safir_prescan_set_text_area(SafirPrescan *p, uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 
 /* The scan triggered by the last step() succeeded: its picture is now the cached one. */
 void safir_prescan_mark_ocr(SafirPrescan *p, uint64_t now_ms);

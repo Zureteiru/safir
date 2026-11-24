@@ -970,7 +970,10 @@ static u32 prescan_poll(void) {
         s_pre_ready = false;
         s_pre_title = s_title_id;
     }
-    if (safir_prescan_step(&s_pre, s_pre_thumb, tw, th, t, 1200) == SAFIR_PRESCAN_RUN_OCR) {
+    /* Text on screen: watch it closely. No text yet (perhaps an animated screen): try rarely,
+     * each try re-reads the model from the SD card. */
+    const u32 gap = s_pre.have_mask ? 600 : s_pre_ready ? 1200 : 5000;
+    if (safir_prescan_step(&s_pre, s_pre_thumb, tw, th, t, gap) == SAFIR_PRESCAN_RUN_OCR) {
         s_pre_ready = false;
         evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
               (unsigned)s_pre_polls);
@@ -978,6 +981,23 @@ static u32 prescan_poll(void) {
         evlog("instant scan: %zu words, model re-read in %u ms", s_scan_words.size(), (unsigned)s_reload_ms);
         safir_prescan_mark_ocr(&s_pre, now_ms()); /* also when no text: do not rescan the same picture */
         s_pre_ready = !s_scan_words.empty();
+        /* Watch only where the text is (plus two cells), so animation beside it is ignored. */
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (unsigned k = 0; k < s_line_box_n; ++k) {
+            x0 = std::min<int>(x0, s_line_box[k][0]);
+            y0 = std::min<int>(y0, s_line_box[k][1]);
+            x1 = std::max<int>(x1, s_line_box[k][2]);
+            y1 = std::max<int>(y1, s_line_box[k][3]);
+        }
+        if (s_pre_ready && s_line_box_n > 0) {
+            const int cx0 = std::max(0, (x0 - (int)s_scan_rect.x) / 8 - 2);
+            const int cy0 = std::max(0, (y0 - (int)s_scan_rect.y) / 8 - 2);
+            const int cx1 = std::min<int>(tw, (x1 - (int)s_scan_rect.x + 7) / 8 + 2);
+            const int cy1 = std::min<int>(th, (y1 - (int)s_scan_rect.y + 7) / 8 + 2);
+            safir_prescan_set_text_area(&s_pre, (uint16_t)cx0, (uint16_t)cy0, (uint16_t)cx1, (uint16_t)cy1);
+        } else {
+            safir_prescan_set_text_area(&s_pre, 0, 0, 0, 0);
+        }
     }
     return safir_prescan_interval_ms(&s_pre, now_ms());
 }

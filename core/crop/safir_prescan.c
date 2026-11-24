@@ -90,6 +90,31 @@ void safir_prescan_reset(SafirPrescan *p) {
     if (p) memset(p, 0, sizeof(*p));
 }
 
+/* Cells changed between a and b (w wide), inside the text area when there is one. */
+static uint32_t area_diff(const SafirPrescan *p, const uint8_t *a, const uint8_t *b, uint16_t w, uint16_t h) {
+    if (!p->have_mask) return safir_thumb_diff(a, b, (size_t)w * h, PRESCAN_CELL_THR);
+    uint32_t changed = 0;
+    for (uint16_t y = p->my0; y < p->my1 && y < h; ++y)
+        changed += safir_thumb_diff(a + (size_t)y * w + p->mx0, b + (size_t)y * w + p->mx0,
+                                    (size_t)((p->mx1 < w ? p->mx1 : w) - p->mx0), PRESCAN_CELL_THR);
+    return changed;
+}
+
+static size_t area_cells(const SafirPrescan *p, uint16_t w, uint16_t h) {
+    if (!p->have_mask) return (size_t)w * h;
+    const uint16_t x1 = p->mx1 < w ? p->mx1 : w, y1 = p->my1 < h ? p->my1 : h;
+    return (size_t)(x1 - p->mx0) * (size_t)(y1 - p->my0);
+}
+
+void safir_prescan_set_text_area(SafirPrescan *p, uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
+    if (!p) return;
+    p->have_mask = x1 > x0 && y1 > y0 && x0 < p->w && y0 < p->h;
+    p->mx0 = x0;
+    p->my0 = y0;
+    p->mx1 = x1;
+    p->my1 = y1;
+}
+
 uint32_t safir_prescan_change_cells(size_t n) {
     uint32_t c = (uint32_t)(n / 400u);
     return c < 12u ? 12u : c;
@@ -100,28 +125,33 @@ SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uin
     if (!p || !thumb || w == 0 || h == 0 || (size_t)w * h > SAFIR_THUMB_MAX) return SAFIR_PRESCAN_NONE;
     const size_t n = (size_t)w * h;
     if (p->have_last && (p->w != w || p->h != h)) { /* textbox changed: start over */
-        p->have_last = p->have_ocr = false;
+        p->have_last = p->have_ocr = p->have_mask = false;
         p->stable_polls = 0;
+        p->differs_since_ms = 0;
     }
-    const uint32_t need = safir_prescan_change_cells(n);
+    const uint32_t need = safir_prescan_change_cells(area_cells(p, w, h));
     /* "Still": at most a blinking cursor's worth of cells moved since the last poll. */
     const uint32_t noise = need / 3u;
-    p->last_diff_to_prev = p->have_last ? safir_thumb_diff(thumb, p->last, n, PRESCAN_CELL_THR) : 0xFFFFFFFFu;
+    p->last_diff_to_prev = p->have_last ? area_diff(p, thumb, p->last, w, h) : 0xFFFFFFFFu;
     if (p->have_last && p->last_diff_to_prev <= noise) {
         if (p->stable_polls < 255) p->stable_polls++;
     } else {
         p->stable_polls = 0;
         p->last_change_ms = now_ms;
     }
-    p->last_diff_to_ocr = p->have_ocr ? safir_thumb_diff(thumb, p->ocr, n, PRESCAN_CELL_THR) : 0xFFFFFFFFu;
+    p->last_diff_to_ocr = p->have_ocr ? area_diff(p, thumb, p->ocr, w, h) : 0xFFFFFFFFu;
+    if (p->last_diff_to_ocr < need) p->differs_since_ms = 0;
+    else if (p->differs_since_ms == 0) p->differs_since_ms = now_ms;
     memcpy(p->last, thumb, n);
     p->w = w;
     p->h = h;
     p->have_last = true;
     p->last_poll_ms = now_ms;
 
-    if (p->stable_polls < 1) return SAFIR_PRESCAN_NONE;            /* still typing out / animating */
     if (p->have_ocr && p->last_diff_to_ocr < need) return SAFIR_PRESCAN_NONE; /* same text as cached */
+    /* Still typing out / animating; an animation that never stops gets scanned after a while. */
+    if (p->stable_polls < 1 && (p->differs_since_ms == 0 || now_ms - p->differs_since_ms < SAFIR_PRESCAN_SETTLE_MS))
+        return SAFIR_PRESCAN_NONE;
     if (p->have_ocr && now_ms - p->last_ocr_ms < min_gap_ms) return SAFIR_PRESCAN_NONE;
     return SAFIR_PRESCAN_RUN_OCR;
 }
@@ -132,12 +162,13 @@ void safir_prescan_mark_ocr(SafirPrescan *p, uint64_t now_ms) {
     p->have_ocr = true;
     p->last_ocr_ms = now_ms;
     p->last_diff_to_ocr = 0;
+    p->differs_since_ms = 0;
 }
 
 bool safir_prescan_cache_valid(const SafirPrescan *p, uint64_t now_ms, uint32_t max_age_ms) {
     if (!p || !p->have_ocr || !p->have_last) return false;
     if (now_ms < p->last_poll_ms || now_ms - p->last_poll_ms > max_age_ms) return false;
-    return p->last_diff_to_ocr < safir_prescan_change_cells((size_t)p->w * p->h);
+    return p->last_diff_to_ocr < safir_prescan_change_cells(area_cells(p, p->w, p->h));
 }
 
 uint32_t safir_prescan_interval_ms(const SafirPrescan *p, uint64_t now_ms) {
