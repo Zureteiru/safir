@@ -155,7 +155,13 @@ SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uin
     /* Still typing out / animating; an animation that never stops gets scanned after a while. */
     if (p->stable_polls < 1 && (p->differs_since_ms == 0 || now_ms - p->differs_since_ms < SAFIR_PRESCAN_SETTLE_MS))
         return SAFIR_PRESCAN_NONE;
-    if (p->have_ocr && now_ms - p->last_ocr_ms < min_gap_ms) return SAFIR_PRESCAN_NONE;
+    /* min_gap_ms holds back screens that never stop moving. A new picture that has come to
+     * rest is read after at most SAFIR_PRESCAN_STILL_GAP_MS (console 2026-11-24: a scan of
+     * the blank transition found no text, and the line that followed half a second later
+     * waited behind a 5 s gap, so opening Safir scanned it again). */
+    uint32_t gap = min_gap_ms;
+    if (p->stable_polls >= 1 && gap > SAFIR_PRESCAN_STILL_GAP_MS) gap = SAFIR_PRESCAN_STILL_GAP_MS;
+    if (p->have_ocr && now_ms - p->last_ocr_ms < gap) return SAFIR_PRESCAN_NONE;
     return SAFIR_PRESCAN_RUN_OCR;
 }
 

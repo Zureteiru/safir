@@ -61,8 +61,10 @@ uint32_t safir_prescan_change_cells(size_t n);
 
 /* Feeds one poll's thumbnail. Returns RUN_OCR when the picture differs from the cached scan's,
  * has stopped changing (or kept changing for SAFIR_PRESCAN_SETTLE_MS: an animated screen),
- * and the last OCR is at least min_gap_ms old. */
+ * and the last OCR is at least min_gap_ms old (SAFIR_PRESCAN_STILL_GAP_MS at most when the
+ * picture has stopped changing; the longer gaps are for screens that never do). */
 #define SAFIR_PRESCAN_SETTLE_MS 1200u
+#define SAFIR_PRESCAN_STILL_GAP_MS 600u
 SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uint16_t w, uint16_t h, uint64_t now_ms,
                                       uint32_t min_gap_ms);
 

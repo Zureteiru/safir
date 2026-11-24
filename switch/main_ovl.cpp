@@ -96,10 +96,11 @@ static const size_t kMaxScanWords = 96;
  * contains the panel itself over the left 448 px of the game. */
 static int s_capture_countdown = 0;
 static const int kBlankFramesBeforeCapture = 4;
-/* First scan after the overlay opens waits longer: the game is still being moved out of
- * focus, and capturing during that transition is suspect for the failures seen right after
- * opening. Failed captures are retried automatically, with a growing delay. */
-static const int kFramesBeforeFirstCapture = 8;
+/* First scan after the overlay opens: was 8 frames (a capture during the focus change was
+ * suspected for the failures right after opening), now 4 like a rescan. A failed capture is
+ * retried after 4 more frames (kRetryFrames), the time it used to wait anyway, so only the
+ * scans that work get faster (~67 ms). */
+static const int kFramesBeforeFirstCapture = 4;
 static int s_capture_failures = 0;
 /* Testers (Persona 5) had to close and reopen the overlay many times before a scan worked.
  * Failed captures are now retried here instead, frame-counted in update(): 4, 8, 15, 30, 30, 30
