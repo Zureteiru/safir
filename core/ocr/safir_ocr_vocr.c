@@ -2151,6 +2151,101 @@ static bool rect_mostly_overlaps(SafirRect a, SafirRect b) {
     return smaller > 0 && inter * 2 > smaller;
 }
 
+static bool is_kana_cp(uint32_t cp) { return cp >= 0x3041 && cp <= 0x30FF && cp != 0x30FB; }
+
+static bool is_kanji_cp(uint32_t cp) {
+    return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || cp == 0x3005 /* 々 */;
+}
+
+/* True when line t has a kanji under screen column x. */
+static bool kanji_under(const SafirTextLine *t, int x) {
+    for (uint16_t i = 0; i < t->char_count; ++i) {
+        const SafirRect *r = &t->chars[i].screen_box;
+        if (x >= (int)r->x && x < (int)r->x + (int)r->w) return is_kanji_cp(t->chars[i].codepoint);
+    }
+    return false;
+}
+
+/* Height in screen pixels of the ink in screen rows [y0, y1) and columns [x0, x1), measured in
+ * the plan band that holds them (0 when no band does). Ink: pixels far from the area's median
+ * (the background), in rows with a few of them. */
+static unsigned ink_height(const uint8_t *buf, const SafirScanPlan *plan, int x0, int x1, int y0, int y1) {
+    for (unsigned j = 0; j < plan->count; ++j) {
+        const SafirScanBlock *b = &plan->blocks[j];
+        if (x0 < b->screen.x || y0 < b->screen.y || x1 > b->screen.x + b->screen.w || y1 > b->screen.y + b->screen.h)
+            continue;
+        const int s = b->scale ? b->scale : 1;
+        const int bx0 = (x0 - b->screen.x) / s, bx1 = (x1 - b->screen.x) / s;
+        const int by0 = (y0 - b->screen.y) / s, by1 = (y1 - b->screen.y) / s;
+        if (bx1 <= bx0 || by1 <= by0 || bx1 > b->w || by1 > b->h) continue;
+        const uint8_t *px = buf + b->offset;
+        uint32_t hist[256];
+        memset(hist, 0, sizeof(hist));
+        for (int y = by0; y < by1; ++y)
+            for (int x = bx0; x < bx1; ++x) hist[px[(size_t)y * b->w + x]]++;
+        const uint32_t total = (uint32_t)((bx1 - bx0) * (by1 - by0));
+        uint32_t acc = 0;
+        int med = 0;
+        while (med < 255 && (acc += hist[med]) * 2 < total) ++med;
+        const int need = (bx1 - bx0) / 50 > 2 ? (bx1 - bx0) / 50 : 2;
+        int first = -1, last = -1;
+        for (int y = by0; y < by1; ++y) {
+            int n = 0;
+            for (int x = bx0; x < bx1; ++x) {
+                const int d = (int)px[(size_t)y * b->w + x] - med;
+                if (d > 64 || d < -64) ++n;
+            }
+            if (n >= need) {
+                if (first < 0) first = y;
+                last = y;
+            }
+        }
+        return first < 0 ? 0u : (unsigned)((last - first + 1) * s);
+    }
+    return 0;
+}
+
+/* Furigana: the line finder reads the ruby over a line's kanji as a line of its own (きのう
+ * over 昨日), which put readings into the word list. A line is dropped as furigana when it is
+ * all kana, sits on the line below it (overlapping it, or a gap under 0.6 of that line's
+ * height), its centre is over a kanji of that line, and its glyphs are small: the ink above
+ * that line is at most 0.58 of that line's ink height (ruby is about half size; finder boxes
+ * pad small text too much to compare them). A speaker's name above the dialogue is kept: it
+ * has kanji, or near full-size glyphs, or sits further away. Lines are sorted top to bottom;
+ * box[] are their screen rectangles; buf and plan hold the decoded bands. */
+static void drop_furigana(SafirOcrResult *out, SafirRect *box, const uint8_t *buf, const SafirScanPlan *plan) {
+    unsigned kept = 0;
+    for (unsigned l = 0; l < out->line_count; ++l) {
+        const SafirTextLine *t = &out->lines[l];
+        bool kana = t->char_count > 0 && t->char_count <= 16;
+        for (uint16_t i = 0; i < t->char_count && kana; ++i) kana = is_kana_cp(t->chars[i].codepoint);
+        bool ruby = false;
+        if (kana) {
+            const SafirRect a = box[l];
+            const int a_bottom = a.y + a.h, a_mid = a.x + a.w / 2;
+            for (unsigned m = 0; m < out->line_count && !ruby; ++m) {
+                if (m == l) continue;
+                const SafirRect b = box[m];
+                const int gap = (int)b.y - a_bottom;
+                if (!(b.y > a.y && gap * 10 <= (int)b.h * 6 && gap * 3 >= -2 * (int)a.h &&
+                      kanji_under(&out->lines[m], a_mid)))
+                    continue;
+                const int top_end = (int)b.y < a_bottom ? (int)b.y : a_bottom; /* rows above line m only */
+                const unsigned ink_a = ink_height(buf, plan, a.x, a.x + a.w, a.y, top_end);
+                const unsigned ink_b = ink_height(buf, plan, b.x, b.x + b.w, b.y, b.y + b.h);
+                ruby = ink_a > 0 && ink_b > 0 && ink_a * 100 <= ink_b * 58;
+                if (s_scan_debug)
+                    fprintf(stderr, "  line %u over line %u: ink %u vs %u px%s\n", l, m, ink_a, ink_b,
+                            ruby ? ": furigana, dropped" : "");
+            }
+        }
+        if (ruby) continue;
+        if (kept != l) { out->lines[kept] = out->lines[l]; box[kept] = box[l]; }
+        kept++;
+    }
+    out->line_count = (uint16_t)kept;
+}
+
 bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf, const SafirScanPlan *plan,
                                    SafirOcrResult *out) {
     if (!backend || !backend->userdata || !buf || !plan || !out) return false;
@@ -2266,6 +2361,7 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
                 SafirRect r = box[m]; box[m] = box[m - 1]; box[m - 1] = r;
             }
         }
+        drop_furigana(out, box, buf, plan);
     }
     if (out->line_count == 0) {
         OCR_ERR("%u blocks, no Japanese text in them", (unsigned)plan->count);
