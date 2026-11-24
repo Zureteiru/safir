@@ -104,8 +104,10 @@ def compress_block(data: bytes, comp_type: int) -> bytes:
 
 class TermEntry:
     def __init__(self, term: str, reading: str, glossary: str, pos_mask: int = POS_OTHER,
-                 pitch_mask: int = 0, freq_rank: int = 0):
+                 pitch_mask: int = 0, freq_rank: int = 0, kana_rank: int = 0):
         self.term = term.strip()
+        # Rank of the reading written in kana (Jiten's "㋕" rows), for the reading key; 0 = none.
+        self.kana_rank = min(kana_rank, 65535)
         self.reading = reading.strip() if reading else term.strip()
         self.glossary = glossary.strip()
         self.pos_mask = pos_mask
@@ -179,6 +181,19 @@ def jmdict_priority(term_tags: str) -> int:
     return best
 
 
+# (term, reading) -> lowest rank of the rows marked "㋕" (Jiten: the rank of that reading when
+# written in kana). 頭 is rank 261 written 頭 (read あたま), but 37375 written かしら, where the
+# particle かしら must win; the plain minimum made kana かしら show 頭.
+KANA_FREQS: Dict[Tuple[str, str], int] = {}
+
+
+def is_kana_freq(val) -> bool:
+    if not isinstance(val, dict):
+        return False
+    f = val.get("frequency", val)
+    return isinstance(f, dict) and str(f.get("displayValue", "")).endswith("\u32d5")
+
+
 def parse_freq(val) -> Tuple[str, int]:
     """(reading or "", rank) from any Yomitan frequency value: 12, {"value": 12, "displayValue": ".."},
     {"reading": "..", "frequency": 12} or {"reading": "..", "frequency": {"value": 12, ...}}."""
@@ -212,6 +227,8 @@ def load_freqs(zip_path: str, freqs: Dict[Tuple[str, str], int]) -> int:
                     key = (str(item[0]), reading)
                     if key not in freqs or rank < freqs[key]:
                         freqs[key] = rank
+                    if is_kana_freq(item[2]) and (key not in KANA_FREQS or rank < KANA_FREQS[key]):
+                        KANA_FREQS[key] = rank
                     rows += 1
     return rows
 
@@ -318,7 +335,8 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
                     FREQ_RANK_LIMIT + min(score_rank[key] * 2766 // max_score_rank, 2766)
             else:
                 freq_rank = score_rank[key]
-            entries.append(TermEntry(term, reading, glossary, g["pos"], pitch_mask, freq_rank))
+            kana_rank = KANA_FREQS.get((term, reading), 0)
+            entries.append(TermEntry(term, reading, glossary, g["pos"], pitch_mask, freq_rank, kana_rank))
 
     return entries
 
@@ -408,7 +426,14 @@ def pack_dictionary(entries: List[TermEntry], output_path: str, compression_type
             key_reading = e.reading.encode('utf-8')
             # A key that only matches the READING (擦る under する) ranks behind every entry
             # whose written form is the key (する "to do"), as Yomitan prefers for kana text.
-            reading_rank = min(e.freq_rank + 32768, 65535) if e.freq_rank else 0
+            # A reading the frequency list never sees written in kana (no "㋕" rank inside the
+            # listed range: 頭 read かしら) goes behind every reading that is, keeping the order
+            # of the written form among those. A listed kana rank is not used directly: a row
+            # like "だれ 3777" counts for every entry spelled だれ, the obscure ones too.
+            base = e.freq_rank
+            if KANA_FREQS and base and not (0 < e.kana_rank < FREQ_RANK_LIMIT):
+                base = FREQ_RANK_LIMIT + min(base, 32767 - FREQ_RANK_LIMIT)
+            reading_rank = min(base + 32768, 65535) if base else 0
             index_items.append((key_reading, block_id, offset, gloss_len, e.pos_mask, e.pitch_mask, reading_rank))
 
     # Sort index items lexicographically by key_bytes (matches C strcmp)
