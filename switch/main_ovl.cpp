@@ -22,6 +22,8 @@ extern "C" {
 #include "safir_text.h"
 #include "safir_prescan.h"
 #include "safir_region_suggest.h"
+#include "safir_anki.h"
+#include "anki_net.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +35,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <string>
 #include <vector>
+#include <atomic>
 
 /* ------------------------------------------------------------------------- */
 /* State                                                                     */
@@ -1052,12 +1055,121 @@ static void prescan_stop_thread(void) {
     s_pre_started = false;
 }
 
+/* ---- Anki (AnkiConnect on a PC): one job at a time on its own thread, because sockets
+ * block for seconds. Buffers are static (about 25 KB); the sockets are opened per job. */
+static SafirAnkiSettings s_anki;
+static char s_anki_front[512], s_anki_back[4096];
+static char s_anki_req[6144], s_anki_http[8192], s_anki_resp[4096];
+static char s_anki_found[8][16];
+static int s_anki_found_n = 0;
+enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_SCAN };
+static AnkiJob s_anki_job = ANKI_IDLE;
+static Thread s_anki_thread;
+static bool s_anki_thread_live = false;
+static std::atomic<bool> s_anki_done{ false };
+static char s_anki_msg[160];
+static char s_anki_job_host[48];
+static void save_config(const char *combo);
+static char s_scan_combo_name[48] = "ZL+ZR";
+
+/* One POST; HTTP status (0: no connection) and the body. */
+static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms) {
+    *body = "";
+    *body_len = 0;
+    const size_t n = safir_anki_http_post(host, SAFIR_ANKI_PORT, json, s_anki_http, sizeof(s_anki_http));
+    if (n == 0) return 0;
+    const int got = safir_net_post(host, SAFIR_ANKI_PORT, s_anki_http, n, s_anki_resp, sizeof(s_anki_resp), timeout_ms);
+    if (got <= 0) return 0;
+    return safir_anki_http_status(s_anki_resp, (size_t)got, body, body_len);
+}
+
+static void anki_thread(void *) {
+    if (!safir_net_open()) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: the network did not start.");
+        s_anki_done = true;
+        return;
+    }
+    const char *body;
+    size_t blen;
+    if (s_anki_job == ANKI_SEND) {
+        const int st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
+        safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+    } else {
+        static char open[16][16];
+        uint32_t me = 0;
+        int checked = 0;
+        const int k = safir_net_scan(SAFIR_ANKI_PORT, open, 16, &me, &checked);
+        int needs_key = 0;
+        s_anki_found_n = 0;
+        for (int i = 0; i < k && s_anki_found_n < 8; ++i) {
+            const int st = anki_post(open[i], safir_anki_version_request(), &body, &blen, 2000);
+            const int v = safir_anki_version_of(st, body, blen);
+            if (v == -2) ++needs_key;
+            if (v >= 0 || v == -2) snprintf(s_anki_found[s_anki_found_n++], 16, "%s", open[i]);
+        }
+        char mine[16];
+        safir_ip_text(me, mine, sizeof(mine));
+        if (me == 0)
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "No network: connect the Switch to Wi-Fi.");
+        else if (s_anki_found_n == 0)
+            snprintf(s_anki_msg, sizeof(s_anki_msg),
+                     "No Anki near %s. AnkiConnect config: \"webBindAddress\": \"0.0.0.0\"", mine);
+        else
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "Found Anki on %s%s%s", s_anki_found[0],
+                     s_anki_found_n > 1 ? " (\uE07B\uE07C picks another)" : "", needs_key ? " (needs a key)" : "");
+        evlog("anki scan from %s: %d hosts checked, %d with the port open, %d AnkiConnect", mine, checked, k,
+              s_anki_found_n);
+    }
+    safir_net_close();
+    s_anki_done = true;
+}
+
+static void anki_join(void) {
+    if (!s_anki_thread_live) return;
+    threadWaitForExit(&s_anki_thread);
+    threadClose(&s_anki_thread);
+    s_anki_thread_live = false;
+}
+
+static bool anki_start(AnkiJob job) {
+    if (s_anki_job != ANKI_IDLE) return false;
+    anki_join();
+    s_anki_job = job;
+    s_anki_done = false;
+    snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
+    Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
+    if (R_SUCCEEDED(rc)) rc = threadStart(&s_anki_thread);
+    if (R_FAILED(rc)) {
+        threadClose(&s_anki_thread);
+        s_anki_job = ANKI_IDLE;
+        return false;
+    }
+    s_anki_thread_live = true;
+    return true;
+}
+
+/* Main thread, every frame: hands a finished job's message to the screen. */
+static bool anki_poll(char *note, size_t note_cap) {
+    if (s_anki_job == ANKI_IDLE || !s_anki_done) return false;
+    anki_join();
+    const AnkiJob job = s_anki_job;
+    s_anki_job = ANKI_IDLE;
+    evlog("anki: %s", s_anki_msg);
+    if (job == ANKI_SCAN && s_anki_found_n > 0) {
+        bool keep = false;
+        for (int i = 0; i < s_anki_found_n; ++i) keep |= strcmp(s_anki_found[i], s_anki.host) == 0;
+        if (!keep) snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[0]);
+        save_config(s_scan_combo_name);
+    }
+    snprintf(note, note_cap, "%s", s_anki_msg);
+    return true;
+}
+
 /* sdmc:/config/safir/config.ini, [safir] scan_combo=ZL+ZR (libtesla key names: L R ZL ZR
  * LS RS DUP DDOWN DLEFT DRIGHT A B X Y MINUS PLUS). The combo opens the overlay, which
  * scans at once, and hides it again. Written with the default on first start. */
 static const char *kConfigPath = "sdmc:/config/safir/config.ini";
 static const char *kDefaultScanCombo = "ZL+ZR";
-static char s_scan_combo_name[48] = "ZL+ZR";
 
 /* Writes config.ini with the current values. The Settings screen calls it on every change, so
  * nobody has to edit the file; unknown keys a user added by hand are not kept. */
@@ -1095,11 +1207,16 @@ static void save_config(const char *combo) {
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
             s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
             s_save_scans ? 1 : 0, s_instant ? 1 : 0);
+    fprintf(f, "; Anki (AnkiConnect add-on on a PC; Settings > Anki PC finds it). In AnkiConnect's config\n"
+               "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup adds a card.\n"
+               "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\n",
+            s_anki.host, s_anki.deck, s_anki.model, s_anki.front, s_anki.back, s_anki.key);
     fclose(f);
 }
 
 static void load_scan_combo(void) {
     std::string combo = kDefaultScanCombo;
+    safir_anki_settings_default(&s_anki);
     FILE *f = fopen(kConfigPath, "r");
     if (f) {
         char line[128];
@@ -1117,6 +1234,12 @@ static void load_scan_combo(void) {
             if (key == "scan_combo" && !val.empty()) combo = val;
             if (key == "save_scans") s_save_scans = (val == "1" || val == "on" || val == "true");
             if (key == "instant_scan") s_instant = (val == "1" || val == "on" || val == "true");
+            if (key == "anki_host") snprintf(s_anki.host, sizeof(s_anki.host), "%s", val.c_str());
+            if (key == "anki_deck" && !val.empty()) snprintf(s_anki.deck, sizeof(s_anki.deck), "%s", val.c_str());
+            if (key == "anki_model" && !val.empty()) snprintf(s_anki.model, sizeof(s_anki.model), "%s", val.c_str());
+            if (key == "anki_front" && !val.empty()) snprintf(s_anki.front, sizeof(s_anki.front), "%s", val.c_str());
+            if (key == "anki_back" && !val.empty()) snprintf(s_anki.back, sizeof(s_anki.back), "%s", val.c_str());
+            if (key == "anki_key") snprintf(s_anki.key, sizeof(s_anki.key), "%s", val.c_str());
             if (key == "ocr_model") {
                 s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : OCR_MODEL_AUTO;
             }
@@ -1247,6 +1370,31 @@ static void select_line(int dir) {
         if (d < best_d) { best_d = d; best = (int)i; }
     }
     if (best >= 0) select_word(best);
+}
+
+/* Minus in the popup: the shown entry as a card, sent on the Anki thread. */
+static void add_to_anki(void) {
+    if (!s_anki.host[0]) {
+        set_pill("Anki: no PC yet.  settings > Anki PC");
+        return;
+    }
+    if (s_anki_job != ANKI_IDLE) {
+        set_pill("Anki: busy...");
+        return;
+    }
+    const ScanWord &w = s_scan_words[s_sel];
+    const EntryView &e = s_entries[s_entry];
+    const std::vector<uint32_t> *line = w.line < s_scan_lines.size() ? &s_scan_lines[w.line] : nullptr;
+    char source[32];
+    snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
+    safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), line ? line->data() : nullptr,
+                    line ? line->size() : 0, w.char_start, w.char_count, s_title_id ? source : "", s_anki_front,
+                    sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back));
+    if (safir_anki_add_note_request(&s_anki, s_anki_front, s_anki_back, s_anki_req, sizeof(s_anki_req)) == 0) {
+        set_pill("Anki: the card is too long.");
+        return;
+    }
+    if (anki_start(ANKI_SEND)) set_pill("Anki: sending %s...", e.headword.c_str());
 }
 
 static void step_entry(int dir) {
@@ -1407,6 +1555,7 @@ enum SettingRow {
     SET_OCR_MODEL,
     SET_TOUCH_SCAN,
     SET_SAVE_SCANS,
+    SET_ANKI,        /* the PC with AnkiConnect */
     SET_ROWS
 };
 
@@ -1476,6 +1625,10 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Keep screenshots (bug reports)");
         snprintf(value, vcap, "%s", s_save_scans ? "On" : "Off");
         break;
+    case SET_ANKI:
+        snprintf(label, lcap, "Anki PC (A: find)");
+        snprintf(value, vcap, "%s", s_anki_job == ANKI_SCAN ? "searching..." : s_anki.host[0] ? s_anki.host : "not set");
+        break;
     default:
         label[0] = '\0';
     }
@@ -1524,6 +1677,20 @@ static void setting_change(int row, int dir) {
         break;
     case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
     case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
+    case SET_ANKI:
+        if (dir == 0) {
+            if (anki_start(ANKI_SCAN)) snprintf(s_set_note, sizeof(s_set_note), "Looking for Anki on the network...");
+            return;
+        }
+        if (s_anki_job != ANKI_IDLE || s_anki_found_n < 2) return;
+        {
+            int cur = 0;
+            for (int i = 0; i < s_anki_found_n; ++i)
+                if (strcmp(s_anki_found[i], s_anki.host) == 0) cur = i;
+            cur = (cur + dir + s_anki_found_n) % s_anki_found_n;
+            snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[cur]);
+        }
+        break;
     default: return;
     }
     save_config(s_scan_combo_name);
@@ -1797,7 +1964,7 @@ private:
         /* Footer: controls, and which word of the scan this is. */
         s32 fy = y + ph - 9;
         char hint[160];
-        snprintf(hint, sizeof(hint), " entry    word    scroll    rescan    close");
+        snprintf(hint, sizeof(hint), " entry    word    scroll    rescan    close    Anki");
         r->drawString(hint, false, x + kPad, fy, kSmallFont, a(kDim));
         char pos[24];
         snprintf(pos, sizeof(pos), "word %d/%zu", s_sel + 1, s_scan_words.size());
@@ -1878,6 +2045,13 @@ public:
     }
 
     void update_locked() {
+        {
+            char m[160];
+            if (anki_poll(m, sizeof(m))) {
+                snprintf(s_set_note, sizeof(s_set_note), "%s", m);
+                set_pill("%s", m);
+            }
+        }
         /* Reopen detection that does not depend on how the overlay was closed. While it is
          * hidden, libtesla's main thread sleeps in eventWait, so update() stops running; a
          * gap of more than 0.5 s between two updates means it was closed and opened again.
@@ -2056,6 +2230,11 @@ public:
             return false; /* libtesla hides the overlay: back to the game */
         }
         if (keysDown & HidNpadButton_Y) { s_capture_failures = 0; start_scan(); return true; }
+        if ((keysDown & HidNpadButton_Minus) && s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size() &&
+            s_entry >= 0 && s_entry < (int)s_entries.size()) {
+            add_to_anki();
+            return true;
+        }
         if (keysDown & HidNpadButton_Plus) {
             /* Unload safir: nx-ovlloader goes back to the Tesla menu. */
             tsl::Overlay::get()->close();
@@ -2145,6 +2324,8 @@ public:
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
         prescan_stop_thread();        /* joined before anything it uses is closed */
+        safir_net_cancel();
+        anki_join();
         free(s_prescan_buf);
         s_prescan_buf = nullptr;
         free(s_pre_state);

@@ -1,0 +1,39 @@
+/*
+ * switch/anki_net.h
+ *
+ * The network side of Anki mining: small BSD socket buffers opened only while a card is sent
+ * or the PC is looked for, a plain HTTP POST, and the LAN scan for AnkiConnect's port (the
+ * same /24 scan as vnreader's platform/sdl2/lan_scan.cpp). Blocking: call from a thread.
+ */
+#ifndef SAFIR_ANKI_NET_H
+#define SAFIR_ANKI_NET_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+bool safir_net_open(void);  /* socketInitialize with small buffers */
+void safir_net_close(void);
+/* Makes a running scan or post give up soon (on exit). */
+void safir_net_cancel(void);
+
+/* Sends `req` to host:port and reads the reply into resp (NUL-terminated). Bytes read, or -1
+ * when there was no connection. */
+int safir_net_post(const char *host, uint16_t port, const char *req, size_t req_len, char *resp, size_t cap,
+                   int timeout_ms);
+
+/* Hosts on this device's /24 network with `port` open, as "a.b.c.d" into found[]. Returns how
+ * many; *me gets this device's address (0 when there is no network). */
+int safir_net_scan(uint16_t port, char found[][16], int max, uint32_t *me, int *checked);
+
+void safir_ip_text(uint32_t host_order, char *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SAFIR_ANKI_NET_H */

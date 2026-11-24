@@ -88,6 +88,7 @@ if (SAFIR_TARGET STREQUAL "HOST")
         tests/test_soak_fuzz.cpp
         tests/test_ocr_real.cpp
         tests/test_prescan.cpp
+        tests/test_anki.cpp
         tests/bench_hotpaths.cpp
         switch/mock_libnx.c
         switch/games_ini.c
@@ -172,6 +173,7 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     # bg_worker.c and overlay_ui.cpp are host-test only: the console never ran them.
     add_library(safir_switch STATIC
         switch/games_ini.c
+        switch/anki_net.c
         switch/mock_libnx.c
     )
     target_include_directories(safir_switch PUBLIC
