@@ -173,6 +173,21 @@ static Result capture_jpeg(uint8_t *out_gray, SafirRect rect, ViLayerStack stack
     return rc;
 }
 
+/* Instant scans: a JPEG screenshot into buf, no decode and no stale-retake bookkeeping (the
+ * foreground scan's "same as last" check must not see the background polls). Screenshot
+ * layer stack first, then Default. */
+Result safir_capture_jpeg_only(void *buf, size_t cap, size_t *out_size) {
+    if (out_size) *out_size = 0;
+    if (!buf || cap == 0) return MAKERESULT(0x1FF, 10);
+    if (hosversionBefore(10, 0, 0)) return MAKERESULT(0x1FF, 12);
+    u64 size = 0;
+    Result rc = capsscCaptureJpegScreenShot(&size, buf, cap, ViLayerStack_Screenshot, 1000000000LL);
+    if (R_FAILED(rc)) rc = capsscCaptureJpegScreenShot(&size, buf, cap, ViLayerStack_Default, 1000000000LL);
+    if (R_SUCCEEDED(rc) && (size == 0 || size > cap)) rc = MAKERESULT(0x1FF, 11);
+    if (R_SUCCEEDED(rc) && out_size) *out_size = (size_t)size;
+    return rc;
+}
+
 static char s_capture_diag[192] = "";
 static int s_good_attempt = -1; /* attempt that last succeeded; tried first next time */
 

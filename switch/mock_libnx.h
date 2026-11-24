@@ -23,6 +23,8 @@ bool safir_capture_last_jpeg(const uint8_t **data, size_t *size);
 /* What the last capture did about a screenshot byte-identical to the one before (caps:sc can hand back
  * a cached frame, e.g. the first capture after switching games): "" when it was a new picture. */
 const char *safir_capture_stale_note(void);
+/* Instant scans: a JPEG screenshot only (no decode, no stale-retake bookkeeping). */
+Result safir_capture_jpeg_only(void *buf, size_t cap, size_t *out_size);
 #define capsscCaptureRawImageWithTimeout safir_switch_capture_crop
 
 #ifdef __cplusplus

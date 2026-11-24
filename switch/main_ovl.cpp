@@ -20,6 +20,7 @@ extern "C" {
 #include "safir_crop.h"
 #include "games_ini.h"
 #include "safir_text.h"
+#include "safir_prescan.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -588,6 +589,33 @@ static void note_heap_low(const char *when) {
     }
 }
 
+/* Instant scans (config.ini instant_scan=1, Settings "Instant scan"): a background thread
+ * polls the screen while the overlay is hidden and runs the scan when new text has settled
+ * (include/safir_prescan.h). It owns one long-lived JPEG buffer; foreground scans capture into
+ * it too, so they skip re-reading the OCR model from the SD card. Off by default. */
+static const size_t kPrescanJpegBytes = 0x60000; /* 384 KB; caps:sc JPEGs of 720p are smaller */
+static bool s_instant = false;                   /* the setting */
+static void *s_prescan_buf = nullptr;
+static Mutex s_engine_mx;                        /* scan state: UI thread vs. the prescan thread */
+static volatile bool s_pre_fg = true;            /* overlay shown (it starts shown): the thread stands down */
+static volatile bool s_pre_quit = false;
+static bool s_pre_started = false;
+static Thread s_pre_thread;
+static UEvent s_pre_wake;
+/* Heap, only while instant scans are on (.bss is paid for even when they are off). */
+struct PrescanState {
+    SafirPrescan det;
+    uint8_t thumb[SAFIR_THUMB_MAX];
+};
+static PrescanState *s_pre_state = nullptr;
+#define s_pre (s_pre_state->det)
+#define s_pre_thumb (s_pre_state->thumb)
+static volatile bool s_pre_ready = false;        /* s_scan_words hold a pre-scan of the screen */
+static u64 s_pre_title = 0;
+static u32 s_pre_polls = 0, s_pre_fails = 0;
+
+static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; }
+
 /* The capture block exists only between acquire and release, inside run_scan_now(). */
 static bool acquire_capture_buffers(void) {
     if (!s_capture_block) s_capture_block = (uint8_t *)malloc(kCaptureBlockBytes);
@@ -788,11 +816,22 @@ static void run_scan_now_inner(void) {
         return;
     }
 
-    /* The JPEG goes into the model's memory, which is re-read right after decoding. */
+    /* The JPEG goes into the instant-scan buffer when there is one (the model stays loaded),
+     * else into the model's memory, which is re-read right after decoding. */
     size_t lent_bytes = 0;
-    void *jpeg_buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent_bytes);
-    safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
-    Result rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
+    void *jpeg_buf = nullptr;
+    Result rc = MAKERESULT(0x1FF, 10);
+    if (s_prescan_buf) {
+        safir_capture_set_jpeg_buffer(s_prescan_buf, kPrescanJpegBytes);
+        rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
+        if (R_FAILED(rc)) evlog("scan #%u: capture into the instant-scan buffer failed: %s", (unsigned)s_scan_no,
+                                safir_capture_last_diag());
+    }
+    if (R_FAILED(rc)) {
+        jpeg_buf = safir_ocr_vocr_lend_weights(s_switch_ocr, &lent_bytes);
+        safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
+        rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
+    }
     const u32 capture_ms = ms_since(scan_t0); /* screenshot + half-resolution decode (+ stale retake) */
     u32 plan_ms = 0;
 
@@ -894,6 +933,114 @@ static void run_scan_now_inner(void) {
     set_result_pill(nlines, safir_ocr_vocr_is_placeholder() ? "[FAKE OCR] " : "", timing);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Instant scans: the background thread                                       */
+/* ------------------------------------------------------------------------- */
+static void refresh_game_region(void);
+
+/* One poll, with s_engine_mx held. Returns the wait before the next poll, in ms. */
+static u32 prescan_poll(void) {
+    u64 pid = 0;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) return 2000; /* no game running */
+    refresh_game_region();
+    size_t jpeg_size = 0;
+    Result rc = safir_capture_jpeg_only(s_prescan_buf, kPrescanJpegBytes, &jpeg_size);
+    if (R_FAILED(rc)) {
+        if (s_pre_fails++ < 3 || s_pre_fails % 100 == 0)
+            evlog("instant scan: capture failed %04u-%04u (%u times)", 2000u + R_MODULE(rc), R_DESCRIPTION(rc),
+                  (unsigned)s_pre_fails);
+        return 1500;
+    }
+    uint16_t tw = 0, th = 0;
+    int trc = safir_jpeg_thumb8((const uint8_t *)s_prescan_buf, jpeg_size, s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb),
+                                &tw, &th);
+    if (trc != 0) {
+        evlog("instant scan: thumbnail failed (%d)", trc);
+        return 1500;
+    }
+    ++s_pre_polls;
+    const u64 t = now_ms();
+    if (s_pre_title != s_title_id) { /* another game: the cached scan is not for this screen */
+        safir_prescan_reset(&s_pre);
+        s_pre_ready = false;
+        s_pre_title = s_title_id;
+    }
+    if (safir_prescan_step(&s_pre, s_pre_thumb, tw, th, t, 1200) == SAFIR_PRESCAN_RUN_OCR) {
+        s_pre_ready = false;
+        evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
+              (unsigned)s_pre_polls);
+        run_scan_now_body();
+        safir_prescan_mark_ocr(&s_pre, now_ms()); /* also when no text: do not rescan the same picture */
+        s_pre_ready = !s_scan_words.empty();
+    }
+    return safir_prescan_interval_ms(&s_pre, now_ms());
+}
+
+static void prescan_thread(void *) {
+    while (!s_pre_quit) {
+        u32 wait_ms = 500;
+        if (s_instant && s_prescan_buf && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded) {
+            mutexLock(&s_engine_mx);
+            if (!s_pre_fg && !s_pre_quit) wait_ms = prescan_poll();
+            mutexUnlock(&s_engine_mx);
+        }
+        waitSingle(waiterForUEvent(&s_pre_wake), (u64)wait_ms * 1000000ULL);
+    }
+}
+
+/* Allocates the JPEG buffer and starts the thread. False (with a note) when memory is short. */
+static bool prescan_enable(char *note, size_t note_cap) {
+    if (s_share_fb) {
+        snprintf(note, note_cap, "Not available with share_popup_memory=1.");
+        return false;
+    }
+    if (!s_prescan_buf) {
+        /* Keep room for a scan's capture block after taking the buffer. */
+        if (largest_free_block() < kPrescanJpegBytes + kCaptureBlockBytes + 64 * 1024) {
+            snprintf(note, note_cap, "Not enough memory (%zu KB free). Raise the overlay heap to 6 MB.",
+                     largest_free_block() / 1024);
+            return false;
+        }
+        s_prescan_buf = malloc(kPrescanJpegBytes);
+        if (!s_prescan_buf) {
+            snprintf(note, note_cap, "Not enough memory for instant scans.");
+            return false;
+        }
+    }
+    if (!s_pre_state) {
+        s_pre_state = (PrescanState *)malloc(sizeof(PrescanState));
+        if (!s_pre_state) {
+            snprintf(note, note_cap, "Not enough memory for instant scans.");
+            return false;
+        }
+    }
+    if (!s_pre_started) {
+        ueventCreate(&s_pre_wake, true);
+        s_pre_quit = false;
+        /* 64 KB stack from libnx (stack_mem NULL: it allocates and frees it). */
+        Result rc = threadCreate(&s_pre_thread, prescan_thread, nullptr, nullptr, 0x10000, 0x3B, -2);
+        if (R_SUCCEEDED(rc)) rc = threadStart(&s_pre_thread);
+        if (R_FAILED(rc)) {
+            snprintf(note, note_cap, "Could not start the background thread (%x).", (unsigned)rc);
+            return false;
+        }
+        s_pre_started = true;
+    }
+    safir_prescan_reset(&s_pre);
+    s_pre_ready = false;
+    note[0] = '\0';
+    return true;
+}
+
+static void prescan_stop_thread(void) {
+    if (!s_pre_started) return;
+    s_pre_quit = true;
+    ueventSignal(&s_pre_wake);
+    threadWaitForExit(&s_pre_thread);
+    threadClose(&s_pre_thread);
+    s_pre_started = false;
+}
+
 /* sdmc:/config/safir/config.ini, [safir] scan_combo=ZL+ZR (libtesla key names: L R ZL ZR
  * LS RS DUP DDOWN DLEFT DRIGHT A B X Y MINUS PLUS). The combo opens the overlay, which
  * scans at once, and hides it again. Written with the default on first start. */
@@ -929,11 +1076,14 @@ static void save_config(const char *combo) {
                "; 1: touching the screen with two fingers also opens Safir and scans (for games that use ZL+ZR).\n"
                "touch_scan=%d\n"
                "; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).\n"
-               "save_scans=%d\n",
+               "save_scans=%d\n"
+               "; 1: instant scans. While Safir is hidden it watches the textbox and reads new text in the\n"
+               "; background, so opening it shows the words at once. Uses 384 KB and some battery.\n"
+               "instant_scan=%d\n",
             combo, width,
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
             s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
-            s_save_scans ? 1 : 0);
+            s_save_scans ? 1 : 0, s_instant ? 1 : 0);
     fclose(f);
 }
 
@@ -955,6 +1105,7 @@ static void load_scan_combo(void) {
             trim(val);
             if (key == "scan_combo" && !val.empty()) combo = val;
             if (key == "save_scans") s_save_scans = (val == "1" || val == "on" || val == "true");
+            if (key == "instant_scan") s_instant = (val == "1" || val == "on" || val == "true");
             if (key == "ocr_model") {
                 s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : OCR_MODEL_AUTO;
             }
@@ -1239,6 +1390,7 @@ static char s_set_note[96] = "";
 enum SettingRow {
     SET_GAME,        /* this game's textbox: info */
     SET_GAME_RESET,  /* forget this game's textbox */
+    SET_INSTANT,
     SET_OCR_MODEL,
     SET_TOUCH_SCAN,
     SET_SAVE_SCANS,
@@ -1267,6 +1419,10 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_GAME_RESET:
         snprintf(label, lcap, "Reset this game (full screen again)");
         snprintf(value, vcap, "%s", game_has_region() ? "A" : "-");
+        break;
+    case SET_INSTANT:
+        snprintf(label, lcap, "Instant scan (reads new text in the background)");
+        snprintf(value, vcap, "%s", s_instant ? "On" : "Off");
         break;
     case SET_OCR_MODEL:
         snprintf(label, lcap, "OCR model (after restart)");
@@ -1302,6 +1458,16 @@ static void setting_change(int row, int dir) {
         s_ocr_model_pref = (s_ocr_model_pref + 3 + step) % 3;
         snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts.");
         break;
+    case SET_INSTANT:
+        if (!s_instant) {
+            if (!prescan_enable(s_set_note, sizeof(s_set_note))) return; /* the note says why */
+            s_instant = true;
+            snprintf(s_set_note, sizeof(s_set_note), "On: close Safir, advance the text, open it again.");
+        } else {
+            s_instant = false;
+            s_pre_ready = false;
+        }
+        break;
     case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
     case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
     default: return;
@@ -1313,6 +1479,12 @@ static void setting_change(int row, int dir) {
 class PopupScreen : public tsl::elm::Element {
 public:
     virtual void draw(tsl::gfx::Renderer *r) override {
+        mutexLock(&s_engine_mx); /* the instant-scan thread may be writing the scan state */
+        draw_locked(r);
+        mutexUnlock(&s_engine_mx);
+    }
+
+    void draw_locked(tsl::gfx::Renderer *r) {
         r->clearScreen();
         s_pop_w = s_pop_h = 0;
         if (s_capture_countdown > 0) return; /* keep the layer empty: it is in the screenshot */
@@ -1613,6 +1785,12 @@ public:
     }
 
     virtual void update() override {
+        mutexLock(&s_engine_mx);
+        update_locked();
+        mutexUnlock(&s_engine_mx);
+    }
+
+    void update_locked() {
         /* Reopen detection that does not depend on how the overlay was closed. While it is
          * hidden, libtesla's main thread sleeps in eventWait, so update() stops running; a
          * gap of more than 0.5 s between two updates means it was closed and opened again.
@@ -1640,6 +1818,25 @@ public:
 
         if (!s_assets_probed) {
             load_assets_if_needed();
+        }
+        if (s_scan_on_show && s_instant && s_pre_ready && !s_scan_words.empty()) {
+            /* Instant scan: the background thread already read this screen. */
+            refresh_game_region();
+            const u64 t = now_ms();
+            const u32 max_age = safir_prescan_interval_ms(&s_pre, t) + 500;
+            if (s_pre_title == s_title_id && safir_prescan_cache_valid(&s_pre, t, max_age)) {
+                evlog("scan on show: instant result of scan #%u (poll %llu ms old)", (unsigned)s_scan_no,
+                      (unsigned long long)(t - s_pre.last_poll_ms));
+                s_scan_on_show = false;
+                s_capture_countdown = 0;
+                s_entries.clear();
+                s_entries_for = -1;
+                s_layout.word = -2;
+                select_word(0);
+                set_pill("Instant (pre-scanned)");
+            } else {
+                evlog("scan on show: instant result is stale, scanning again");
+            }
         }
         if (s_scan_on_show) {
             evlog("scan on show: countdown was %d", s_capture_countdown);
@@ -1684,6 +1881,14 @@ public:
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft,
                              HidAnalogStickState joyStickPosRight) override {
+        mutexLock(&s_engine_mx);
+        bool handled = input_locked(keysDown, keysHeld, touchPos, joyStickPosLeft, joyStickPosRight);
+        mutexUnlock(&s_engine_mx);
+        return handled;
+    }
+
+    bool input_locked(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft,
+                      HidAnalogStickState joyStickPosRight) {
         (void)touchPos;
         (void)joyStickPosLeft;
         if (keysDown & (HidNpadButton_B | HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Y))
@@ -1776,6 +1981,14 @@ public:
             if (slots && arena) tsl::gfx::Renderer::setGlyphCacheStorage(slots, kGlyphSlots, arena, kGlyphArena);
             else { free(slots); free(arena); } /* the small built-in storage stays */
         }
+        mutexInit(&s_engine_mx);
+        if (s_instant) { /* the instant-scan buffer before the popup takes the rest */
+            char note[96];
+            if (!prescan_enable(note, sizeof(note))) {
+                s_instant = false;
+                evlog("instant scan off: %s", note);
+            }
+        }
         choose_popup_size();          /* then the widest popup layer that still fits */
         choose_shared_model();        /* share_popup_memory=1: the model that fits in it */
 
@@ -1792,6 +2005,11 @@ public:
          * dictionary's FILE* was still open: libc's exit() then flushed that stream
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
+        prescan_stop_thread();        /* joined before anything it uses is closed */
+        free(s_prescan_buf);
+        s_prescan_buf = nullptr;
+        free(s_pre_state);
+        s_pre_state = nullptr;
 
         safir_dict_close(&s_switch_dict);
         s_dict_loaded = false;
@@ -1808,7 +2026,8 @@ public:
     }
 
     virtual void onShow() override {
-        ::requestForeground(true);  /* tells the Core-3 worker to stand down */
+        ::requestForeground(true);
+        s_pre_fg = true;            /* the instant-scan thread stands down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
         s_settings = false;
         evlog("onShow (popup %s, word %d, countdown %d, scans so far %u)", s_popup ? "open" : "closed", s_sel,
@@ -1817,6 +2036,7 @@ public:
 
     virtual void onHide() override {
         ::requestForeground(false);
+        s_pre_fg = false;
         s_hide_count = s_hide_count + 1; /* may run on libtesla's input thread: no file I/O here */
     }
 

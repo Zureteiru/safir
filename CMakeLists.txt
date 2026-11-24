@@ -87,6 +87,7 @@ if (SAFIR_TARGET STREQUAL "HOST")
         tests/test_e2e_vn.cpp
         tests/test_soak_fuzz.cpp
         tests/test_ocr_real.cpp
+        tests/test_prescan.cpp
         tests/bench_hotpaths.cpp
         switch/mock_libnx.c
         switch/games_ini.c
