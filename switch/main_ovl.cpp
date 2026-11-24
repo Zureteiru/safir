@@ -1069,6 +1069,7 @@ static bool s_anki_thread_live = false;
 static std::atomic<bool> s_anki_done{ false };
 static char s_anki_msg[160];
 static char s_anki_job_host[48];
+static char s_anki_log[160]; /* written by the Anki thread, logged by anki_poll (main thread) */
 static void save_config(const char *combo);
 static char s_scan_combo_name[48] = "ZL+ZR";
 
@@ -1117,8 +1118,8 @@ static void anki_thread(void *) {
         else
             snprintf(s_anki_msg, sizeof(s_anki_msg), "Found Anki on %s%s%s", s_anki_found[0],
                      s_anki_found_n > 1 ? " (\uE07B\uE07C picks another)" : "", needs_key ? " (needs a key)" : "");
-        evlog("anki scan from %s: %d hosts checked, %d with the port open, %d AnkiConnect", mine, checked, k,
-              s_anki_found_n);
+        snprintf(s_anki_log, sizeof(s_anki_log), "anki scan from %s: %d hosts checked, %d with the port open, %d AnkiConnect",
+                 mine, checked, k, s_anki_found_n);
     }
     safir_net_close();
     s_anki_done = true;
@@ -1136,9 +1137,14 @@ static bool anki_start(AnkiJob job) {
     anki_join();
     s_anki_job = job;
     s_anki_done = false;
+    s_anki_log[0] = '\0';
     snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
     Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
-    if (R_SUCCEEDED(rc)) rc = threadStart(&s_anki_thread);
+    if (R_FAILED(rc)) {
+        s_anki_job = ANKI_IDLE;
+        return false;
+    }
+    rc = threadStart(&s_anki_thread);
     if (R_FAILED(rc)) {
         threadClose(&s_anki_thread);
         s_anki_job = ANKI_IDLE;
@@ -1154,6 +1160,7 @@ static bool anki_poll(char *note, size_t note_cap) {
     anki_join();
     const AnkiJob job = s_anki_job;
     s_anki_job = ANKI_IDLE;
+    if (s_anki_log[0]) evlog("%s", s_anki_log);
     evlog("anki: %s", s_anki_msg);
     if (job == ANKI_SCAN && s_anki_found_n > 0) {
         bool keep = false;
@@ -2131,6 +2138,7 @@ public:
                     }
                     s_region_known = false;
                     refresh_game_region(); /* back to the saved box until A */
+                    s_pre_ready = false;   /* an instant result from the full screen is not this box's */
                 } else if (!s_region_saved && s_title_id != 0 && s_offered_title != s_title_id && !s_scan_words.empty()) {
                     SafirRect sb;
                     if (safir_region_suggest(&s_ocr_res, &sb)) {
@@ -2139,6 +2147,12 @@ public:
                         snprintf(prev, sizeof(prev), "%s", s_pill);
                         set_pill("%s  |  Tip: \uE0A2 > Find the textbox", prev);
                     }
+                }
+                if (s_suggest_after_scan && s_capture_failures > kMaxAutoRetries) {
+                    s_suggest_after_scan = false;
+                    s_region_known = false;
+                    refresh_game_region();
+                    snprintf(s_set_note, sizeof(s_set_note), "The screenshot failed: try again.");
                 }
                 if (s_capture_failures > 0 && s_capture_failures <= kMaxAutoRetries) {
                     char keep[sizeof(s_pill)];
@@ -2204,9 +2218,9 @@ public:
             if (keysDown & HidNpadButton_Right) dx += 8;
             if (keysDown & HidNpadButton_Up) dy -= 8;
             if (keysDown & HidNpadButton_Down) dy += 8;
-            dx += joyStickPosLeft.x / 4096;
-            dy -= joyStickPosLeft.y / 4096;
-            const int dw = joyStickPosRight.x / 4096, dh = -joyStickPosRight.y / 4096;
+            dx += joyStickPosLeft.x / 8192 * 2; /* even steps: the box is kept on even pixels */
+            dy -= joyStickPosLeft.y / 8192 * 2;
+            const int dw = joyStickPosRight.x / 8192 * 2, dh = -joyStickPosRight.y / 8192 * 2;
             if (dx || dy || dw || dh) editor_nudge(dx, dy, dw, dh);
             return true;
         }
@@ -2350,6 +2364,10 @@ public:
         s_pre_fg = true;            /* the instant-scan thread stands down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
         s_settings = false;
+        if (s_suggest_after_scan) { /* "Find the textbox" did not finish: back to the saved box */
+            s_suggest_after_scan = false;
+            s_region_known = false;
+        }
         evlog("onShow (popup %s, word %d, countdown %d, scans so far %u)", s_popup ? "open" : "closed", s_sel,
               s_capture_countdown, (unsigned)s_scan_no);
     }
