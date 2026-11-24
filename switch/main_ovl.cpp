@@ -132,6 +132,7 @@ static bool s_use_spotter = true; /* config.ini line_finder=textspot8 (default) 
  * and its two framebuffers (0.5-1.2 MB) hold the screenshot JPEG and then the model; afterwards
  * they are cleared and the popup is drawn again. Saves the whole model block. */
 static bool s_share_fb = false;
+static bool s_share_fb_cfg = false; /* as config.ini says (s_share_fb may fall back to off) */
 static const size_t kJpegLendBytes = 512 * 1024; /* the caps:sc JPEG goes into the lent model memory */
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -900,6 +901,42 @@ static const char *kConfigPath = "sdmc:/config/safir/config.ini";
 static const char *kDefaultScanCombo = "ZL+ZR";
 static char s_scan_combo_name[48] = "ZL+ZR";
 
+/* Writes config.ini with the current values. The Settings screen calls it on every change, so
+ * nobody has to edit the file; unknown keys a user added by hand are not kept. */
+static void save_config(const char *combo) {
+    mkdir("sdmc:/config", 0777);
+    mkdir("sdmc:/config/safir", 0777);
+    FILE *f = fopen(kConfigPath, "w");
+    if (!f) return;
+    char width[16];
+    if (s_forced_popup_width > 0) snprintf(width, sizeof(width), "%d", s_forced_popup_width);
+    else snprintf(width, sizeof(width), "auto");
+    fprintf(f, "[safir]\n; Written by Safir's Settings screen (X in the overlay). Editing by hand also works.\n"
+               "; Buttons pressed together to scan the screen (opens/closes safir).\n"
+               "; Names: L R ZL ZR LS RS DUP DDOWN DLEFT DRIGHT A B X Y MINUS PLUS\n"
+               "scan_combo=%s\n"
+               "; Popup width in screen pixels: auto (widest that fits in memory) or 480-1024.\n"
+               "; The popup is drawn 1:1 (sharp); 384 px tall. 640 = 0.98 MB, 768 = 1.18 MB.\n"
+               "popup_width=%s\n"
+               "; OCR model: auto (Normal when the overlay memory has room, else Small), small or normal.\n"
+               "; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.\n"
+               "ocr_model=%s\n"
+               "; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves\n"
+               "; ~0.6-1.2 MB; the popup is hidden while scanning). Experimental.\n"
+               "share_popup_memory=%d\n"
+               "; Line finder: textspot8 (learned spotter, reads small two-line panels) or classic.\n"
+               "line_finder=%s\n"
+               "; 1: touching the screen with two fingers also opens Safir and scans (for games that use ZL+ZR).\n"
+               "touch_scan=%d\n"
+               "; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).\n"
+               "save_scans=%d\n",
+            combo, width,
+            s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
+            s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
+            s_save_scans ? 1 : 0);
+    fclose(f);
+}
+
 static void load_scan_combo(void) {
     std::string combo = kDefaultScanCombo;
     FILE *f = fopen(kConfigPath, "r");
@@ -921,7 +958,7 @@ static void load_scan_combo(void) {
             if (key == "ocr_model") {
                 s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : OCR_MODEL_AUTO;
             }
-            if (key == "share_popup_memory") s_share_fb = (val == "1" || val == "on" || val == "true");
+            if (key == "share_popup_memory") s_share_fb = s_share_fb_cfg = (val == "1" || val == "on" || val == "true");
             if (key == "line_finder") s_use_spotter = (val != "classic");
             if (key == "touch_scan") tsl::cfg::twoFingerLaunch = !(val == "0" || val == "off" || val == "false");
             if (key == "popup_width") {
@@ -931,30 +968,7 @@ static void load_scan_combo(void) {
         }
         fclose(f);
     } else {
-        mkdir("sdmc:/config", 0777);
-        mkdir("sdmc:/config/safir", 0777);
-        f = fopen(kConfigPath, "w");
-        if (f) {
-            fprintf(f, "[safir]\n; Buttons pressed together to scan the screen (opens/closes safir).\n"
-                       "; Names: L R ZL ZR LS RS DUP DDOWN DLEFT DRIGHT A B X Y MINUS PLUS\n"
-                       "scan_combo=%s\n"
-                       "; Popup width in screen pixels: auto (widest that fits in memory) or 480-1024.\n"
-                       "; The popup is drawn 1:1 (sharp); 384 px tall. 640 = 0.98 MB, 768 = 1.18 MB.\n"
-                       "popup_width=auto\n"
-                       "; OCR model: auto (Normal when the overlay memory has room, else Small), small or normal.\n"
-                       "; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.\n"
-                       "ocr_model=auto\n"
-                       "; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves\n"
-                       "; ~0.6-1.2 MB; the popup is hidden while scanning). Experimental.\n"
-                       "share_popup_memory=0\n"
-                       "; Line finder: textspot8 (learned spotter, reads small two-line panels) or classic.\n"
-                       "line_finder=textspot8\n"
-                       "; 1: touching the screen with two fingers also opens Safir and scans (for games that use ZL+ZR).\n"
-                       "touch_scan=1\n"
-                       "; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).\n"
-                       "save_scans=0\n", kDefaultScanCombo);
-            fclose(f);
-        }
+        save_config(combo.c_str()); /* first start: write the defaults */
     }
     u64 keys = tsl::hlp::comboStringToKeys(combo);
     if (keys == 0) { /* unknown names: fall back rather than lose the shortcut */
@@ -1212,6 +1226,90 @@ static void word_text_block(const ScanWord &w, s32 *bx0, s32 *by0, s32 *bx1, s32
 static s32 layer_x(void) { return (s32)tsl::cfg::LayerPosX * 2 / 3; }
 static s32 layer_y(void) { return (s32)tsl::cfg::LayerPosY * 2 / 3; }
 
+/* ------------------------------------------------------------------------- */
+/* Settings screen (X): everything config.ini and games.ini hold, changed in   */
+/* the overlay itself. Up/down picks a row, A or left/right changes it, B/X    */
+/* closes. Every change is written at once.                                    */
+/* ------------------------------------------------------------------------- */
+static void refresh_game_region(void);
+static bool s_settings = false;
+static int s_set_row = 0;
+static char s_set_note[96] = "";
+
+enum SettingRow {
+    SET_GAME,        /* this game's textbox: info */
+    SET_GAME_RESET,  /* forget this game's textbox */
+    SET_OCR_MODEL,
+    SET_TOUCH_SCAN,
+    SET_SAVE_SCANS,
+    SET_ROWS
+};
+
+static bool game_has_region(void) {
+    SafirRect r;
+    return s_title_id != 0 && safir_games_ini_load(kGamesIniPath, s_title_id, &r);
+}
+
+static void setting_text(int row, char *label, size_t lcap, char *value, size_t vcap) {
+    value[0] = '\0';
+    switch (row) {
+    case SET_GAME:
+        if (s_title_id == 0) {
+            snprintf(label, lcap, "No game running");
+            snprintf(value, vcap, "full screen");
+        } else {
+            snprintf(label, lcap, "Game %016llX textbox", (unsigned long long)s_title_id);
+            if (game_has_region())
+                snprintf(value, vcap, "%u,%u %ux%u", s_scan_rect.x, s_scan_rect.y, s_scan_rect.w, s_scan_rect.h);
+            else snprintf(value, vcap, "full screen");
+        }
+        break;
+    case SET_GAME_RESET:
+        snprintf(label, lcap, "Reset this game (full screen again)");
+        snprintf(value, vcap, "%s", game_has_region() ? "A" : "-");
+        break;
+    case SET_OCR_MODEL:
+        snprintf(label, lcap, "OCR model (after restart)");
+        snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : "Auto");
+        break;
+    case SET_TOUCH_SCAN:
+        snprintf(label, lcap, "Two-finger touch scans");
+        snprintf(value, vcap, "%s", tsl::cfg::twoFingerLaunch ? "On" : "Off");
+        break;
+    case SET_SAVE_SCANS:
+        snprintf(label, lcap, "Keep screenshots (bug reports)");
+        snprintf(value, vcap, "%s", s_save_scans ? "On" : "Off");
+        break;
+    default:
+        label[0] = '\0';
+    }
+}
+
+/* dir: +1 / -1 (left/right), 0 = A. */
+static void setting_change(int row, int dir) {
+    const int step = dir == 0 ? 1 : dir;
+    s_set_note[0] = '\0';
+    switch (row) {
+    case SET_GAME_RESET:
+        if (dir != 0) return;
+        if (s_title_id != 0 && game_has_region() && safir_games_ini_remove(kGamesIniPath, s_title_id)) {
+            s_region_known = false;
+            refresh_game_region();
+            snprintf(s_set_note, sizeof(s_set_note), "This game scans the full screen again.");
+        }
+        return;
+    case SET_OCR_MODEL:
+        s_ocr_model_pref = (s_ocr_model_pref + 3 + step) % 3;
+        snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts.");
+        break;
+    case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
+    case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
+    default: return;
+    }
+    save_config(s_scan_combo_name);
+    evlog("settings: row %d changed", row);
+}
+
 class PopupScreen : public tsl::elm::Element {
 public:
     virtual void draw(tsl::gfx::Renderer *r) override {
@@ -1219,7 +1317,9 @@ public:
         s_pop_w = s_pop_h = 0;
         if (s_capture_countdown > 0) return; /* keep the layer empty: it is in the screenshot */
 
-        if (s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size()) {
+        if (s_settings) {
+            draw_settings(r);
+        } else if (s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size()) {
             draw_popup(r, s_scan_words[s_sel]);
         } else {
             draw_status(r);
@@ -1233,7 +1333,7 @@ public:
     virtual bool onTouch(tsl::elm::TouchEvent event, s32 currX, s32 currY, s32 prevX, s32 prevY, s32 initialX,
                          s32 initialY) override {
         (void)prevX; (void)prevY; (void)initialX; (void)initialY;
-        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0) return true;
+        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings) return true;
         /* Touch coordinates are screen pixels, like the word boxes. */
         if (s_pop_w > 0 && currX >= s_pop_x && currX < s_pop_x + s_pop_w && currY >= s_pop_y &&
             currY < s_pop_y + s_pop_h) {
@@ -1255,6 +1355,33 @@ public:
     }
 
 private:
+    /* Settings list, top centre: one row per setting, the picked row highlighted. */
+    void draw_settings(tsl::gfx::Renderer *r) {
+        const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+        if (!move_layer(r, (1280 - W) / 2, 6)) return;
+        const s32 row_h = 30;
+        s32 y = 0;
+        r->drawRect(0, 0, W, H, a(kBg));
+        r->drawString("Safir settings", false, kPad, y + 26, kBodyFont, a(kAccent));
+        y += 38;
+        for (int i = 0; i < SET_ROWS; ++i) {
+            char label[96], value[48];
+            setting_text(i, label, sizeof(label), value, sizeof(value));
+            if (i == s_set_row) r->drawRect(0, y, W, row_h, a(kStrip));
+            if (i == s_set_row) r->drawRect(0, y, 4, row_h, a(kAccent));
+            r->drawString(label, false, kPad, y + 21, kSmallFont, a(i == s_set_row ? kText : kGloss), W - 160);
+            s32 vw = text_w(r, value, kSmallFont);
+            r->drawString(value, false, W - kPad - vw, y + 21, kSmallFont, a(kReading));
+            y += row_h;
+        }
+        y += 8;
+        if (s_set_note[0]) {
+            r->drawString(s_set_note, false, kPad, y + 16, kSmallFont, a(kRule), W - 2 * kPad);
+            y += 24;
+        }
+        r->drawString(" pick    change    back", false, kPad, std::min<s32>(H - 10, y + 16), kSmallFont, a(kDim));
+    }
+
     /* Status pill (and the explanation box when a scan found nothing), top centre. */
     void draw_status(tsl::gfx::Renderer *r) {
         const s32 W = tsl::cfg::FramebufferWidth;
@@ -1278,7 +1405,7 @@ private:
             y += shown * 20 + 2 * kPad;
         }
         char hint[160];
-        snprintf(hint, sizeof(hint), " rescan    word    game (%s scans)    exit",
+        snprintf(hint, sizeof(hint), " rescan    word    settings    game (%s scans)    exit",
                  s_scan_combo_name);
         s32 hw = std::min<s32>(W, text_w(r, hint, kSmallFont) + 2 * kPad);
         r->drawRect((W - hw) / 2, y, hw, 24, a(kBg));
@@ -1565,6 +1692,21 @@ public:
                   (keysDown & HidNpadButton_Y) ? "Y " : "", s_popup ? "open" : "closed", s_capture_countdown);
         if (s_capture_countdown > 0) return !(keysDown & HidNpadButton_B); /* B still closes */
 
+        if (s_settings) {
+            if (keysDown & (HidNpadButton_B | HidNpadButton_X)) { s_settings = false; return true; }
+            if (keysDown & HidNpadButton_AnyDown) s_set_row = (s_set_row + 1) % SET_ROWS;
+            if (keysDown & HidNpadButton_AnyUp) s_set_row = (s_set_row + SET_ROWS - 1) % SET_ROWS;
+            if (keysDown & HidNpadButton_A) setting_change(s_set_row, 0);
+            if (keysDown & HidNpadButton_AnyRight) setting_change(s_set_row, +1);
+            if (keysDown & HidNpadButton_AnyLeft) setting_change(s_set_row, -1);
+            return true;
+        }
+        if (keysDown & HidNpadButton_X) {
+            s_settings = true;
+            s_set_note[0] = '\0';
+            return true;
+        }
+
         if (keysDown & HidNpadButton_B) {
             if (s_popup) { s_popup = false; return true; }
             return false; /* libtesla hides the overlay: back to the game */
@@ -1668,6 +1810,7 @@ public:
     virtual void onShow() override {
         ::requestForeground(true);  /* tells the Core-3 worker to stand down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
+        s_settings = false;
         evlog("onShow (popup %s, word %d, countdown %d, scans so far %u)", s_popup ? "open" : "closed", s_sel,
               s_capture_countdown, (unsigned)s_scan_no);
     }

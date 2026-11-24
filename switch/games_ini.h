@@ -25,6 +25,9 @@ bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *ou
  */
 bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rect);
 
+/** Removes the TitleID's section (the game goes back to full-screen scans). */
+bool safir_games_ini_remove(const char *ini_path, uint64_t title_id);
+
 #ifdef __cplusplus
 }
 #endif

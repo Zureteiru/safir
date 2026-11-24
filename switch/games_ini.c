@@ -110,8 +110,21 @@ bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *ou
     return false;
 }
 
+/* Copies the file without title_id's section, then writes the new section (rect) or none. */
+static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null);
+
 bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rect) {
+    return rewrite_section(ini_path, title_id, &rect);
+}
+
+bool safir_games_ini_remove(const char *ini_path, uint64_t title_id) {
+    return rewrite_section(ini_path, title_id, NULL);
+}
+
+static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null) {
     if (!ini_path) return false;
+    SafirRect rect = { 0, 0, 0, 0 };
+    if (rect_or_null) rect = *rect_or_null;
     ensure_parent_dirs(ini_path);
 
     char temp_path[512];
@@ -146,12 +159,14 @@ bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rec
                     skipping_existing = false;
                 }
                 if (strcmp(check, target_hdr) == 0 || strcmp(check, target_hdr_lower) == 0) {
-                    /* Write the new section here */
-                    fprintf(out, "[%016" PRIX64 "]\n", title_id);
-                    fprintf(out, "dialogue_x=%u\n", (unsigned)rect.x);
-                    fprintf(out, "dialogue_y=%u\n", (unsigned)rect.y);
-                    fprintf(out, "dialogue_w=%u\n", (unsigned)rect.w);
-                    fprintf(out, "dialogue_h=%u\n\n", (unsigned)rect.h);
+                    /* Write the new section here (or drop it) */
+                    if (rect_or_null) {
+                        fprintf(out, "[%016" PRIX64 "]\n", title_id);
+                        fprintf(out, "dialogue_x=%u\n", (unsigned)rect.x);
+                        fprintf(out, "dialogue_y=%u\n", (unsigned)rect.y);
+                        fprintf(out, "dialogue_w=%u\n", (unsigned)rect.w);
+                        fprintf(out, "dialogue_h=%u\n\n", (unsigned)rect.h);
+                    }
                     skipping_existing = true;
                     replaced = true;
                     continue;
@@ -165,7 +180,7 @@ bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rec
         fclose(in);
     }
 
-    if (!replaced) {
+    if (!replaced && rect_or_null) {
         /* Section was not present in the original file, append it */
         fprintf(out, "\n[%016" PRIX64 "]\n", title_id);
         fprintf(out, "dialogue_x=%u\n", (unsigned)rect.x);
