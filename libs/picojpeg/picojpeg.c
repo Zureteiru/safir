@@ -12,7 +12,12 @@
 #define PJPG_RIGHT_SHIFT_IS_ALWAYS_UNSIGNED 0
 
 // Define PJPG_INLINE to "inline" if your C compiler supports explicit inlining
-#define PJPG_INLINE
+// safir: forced, the bit reader and Huffman helpers are the hot path (~7% faster decoding)
+#if defined(_MSC_VER)
+#define PJPG_INLINE __forceinline
+#else
+#define PJPG_INLINE inline __attribute__((always_inline))
+#endif
 //------------------------------------------------------------------------------
 typedef unsigned char   uint8;
 typedef unsigned short  uint16;
@@ -187,6 +192,11 @@ static uint8 gInBufLeft;
 
 static uint16 gBitBuf;
 static uint8 gBitsLeft;
+// safir: 32-bit bit reader for the entropy-coded data (see huffDecodeExtra()). gFastBits holds
+// gFastN valid bits, top-aligned. gFastOn: it owns the stream position, gBitBuf is stale.
+static unsigned int gFastBits;
+static uint8 gFastN;
+static uint8 gFastOn;
 //------------------------------------------------------------------------------
 static uint16 gImageXSize;
 static uint16 gImageYSize;
@@ -460,6 +470,81 @@ static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pH
    j = (uint8)(j + (code - pHuffTable->mMinCode[i]));
 
    return pHuffVal[j];
+}
+//------------------------------------------------------------------------------
+// safir: the entropy-coded data is read through a 32-bit bit buffer, refilled a byte at a time
+// with getOctet(1). Reading ahead never passes a marker: at FF xx getOctet() puts both back and
+// returns 0xFF, so the marker stays in the stream and the buffer fills with 0xFF padding, as the
+// 16-bit buffer did. fastBegin() takes over gBitBuf's bits before the first block of a scan or
+// restart interval; processRestart() discards the bit buffer anyway, so nothing is handed back.
+static PJPG_INLINE void fastRefill(void)
+{
+   while (gFastN <= 24)
+   {
+      gFastBits |= (unsigned int)getOctet(1) << (24 - gFastN);
+      gFastN = (uint8)(gFastN + 8);
+   }
+}
+
+static void fastBegin(void)
+{
+   gFastN = (uint8)(8 + gBitsLeft); // the valid bits of gBitBuf, top-aligned
+   gFastBits = ((unsigned int)gBitBuf << 16) & ~(0xFFFFFFFFU >> gFastN);
+   gFastOn = 1;
+}
+
+// A Huffman symbol and its extra bits (the low 4 bits of the symbol give their count).
+static PJPG_INLINE uint8 huffDecodeExtra(const HuffTable* pHuffTable, const uint8* pHuffVal, uint16* pExtra)
+{
+   uint8 s, len, n;
+   fastRefill();
+   {
+      const uint16 e = pHuffTable->mLook[gFastBits >> 24];
+      if (e)
+      {
+         len = (uint8)(e >> 8);
+         s = (uint8)e;
+      }
+      else
+      {
+         // Codes longer than 8 bits (or invalid data): the canonical code walk.
+         uint8 i;
+         for (i = 0; i < 16; i++)
+         {
+            const uint16 code = (uint16)(gFastBits >> (31 - i));
+            const uint16 maxCode = pHuffTable->mMaxCode[i];
+            if ((code <= maxCode) && (maxCode != 0xFFFF))
+               break;
+         }
+         if (i == 16)
+         {
+            // As huffDecode(): 17 bits read, symbol 0.
+            gFastBits <<= 16;
+            gFastN = (uint8)(gFastN - 16);
+            fastRefill();
+            gFastBits <<= 1;
+            gFastN--;
+            *pExtra = 0;
+            return 0;
+         }
+         len = (uint8)(i + 1);
+         s = pHuffVal[(uint8)(pHuffTable->mValPtr[i] + ((uint16)(gFastBits >> (32 - len)) - pHuffTable->mMinCode[i]))];
+      }
+   }
+   gFastBits <<= len;
+   gFastN = (uint8)(gFastN - len);
+   n = (uint8)(s & 0xF);
+   if (n)
+   {
+      if (gFastN < n)
+         fastRefill();
+      *pExtra = (uint16)(gFastBits >> (32 - n));
+      gFastBits <<= n;
+      gFastN = (uint8)(gFastN - n);
+   }
+   else
+      *pExtra = 0;
+   return s;
 }
 //------------------------------------------------------------------------------
 static void huffCreate(const uint8* pBits, HuffTable* pHuffTable, const uint8* pHuffVal)
@@ -1010,6 +1095,7 @@ static uint8 init(void)
    gInBufLeft = 0;
    gBitBuf = 0;
    gBitsLeft = 8;
+   gFastOn = 0;
 
    getBits1(8);
    getBits1(8);
@@ -1027,7 +1113,8 @@ static void fixInBuffer(void)
       stuffChar((uint8)gBitBuf);
    
    stuffChar((uint8)(gBitBuf >> 8));
-   
+
+   gFastOn = 0;
    gBitsLeft = 8;
    getBits2(8);
    getBits2(8);
@@ -2176,28 +2263,27 @@ static uint8 decodeNextMCU(void)
    {
       if (gRestartsLeft == 0)
       {
+         gFastOn = 0; // processRestart() reads the stream itself and re-primes gBitBuf
          status = processRestart();
          if (status)
             return status;
       }
       gRestartsLeft--;
-   }      
-   
+   }
+
+   if (!gFastOn)
+      fastBegin();
+
    for (mcuBlock = 0; mcuBlock < gMaxBlocksPerMCU; mcuBlock++)
    {
       uint8 componentID = gMCUOrg[mcuBlock];
       uint8 compQuant = gCompQuant[componentID];	
       uint8 compDCTab = gCompDCTab[componentID];
-      uint8 numExtraBits, compACTab, k;
+      uint8 compACTab, k;
       const int16* pQ = compQuant ? gQuant1 : gQuant0;
       uint16 r, dc;
 
-      uint8 s = huffDecode(compDCTab ? &gHuffTab1 : &gHuffTab0, compDCTab ? gHuffVal1 : gHuffVal0);
-      
-      r = 0;
-      numExtraBits = s & 0xF;
-      if (numExtraBits)
-         r = getBits2(numExtraBits);
+      uint8 s = huffDecodeExtra(compDCTab ? &gHuffTab1 : &gHuffTab0, compDCTab ? gHuffVal1 : gHuffVal0, &r);
       dc = huffExtend(r, s);
             
       dc = dc + gLastDC[componentID];
@@ -2214,11 +2300,7 @@ static uint8 decodeNextMCU(void)
          // Decode, but throw out the AC coefficients in reduce mode.
          for (k = 1; k < 64; k++)
          {
-            s = huffDecode(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2);
-
-            numExtraBits = s & 0xF;
-            if (numExtraBits)
-               getBits2(numExtraBits);
+            s = huffDecodeExtra(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2, &r);
 
             r = s >> 4;
             s &= 15;
@@ -2257,12 +2339,7 @@ static uint8 decodeNextMCU(void)
          {
             uint16 extraBits;
 
-            s = huffDecode(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2);
-
-            extraBits = 0;
-            numExtraBits = s & 0xF;
-            if (numExtraBits)
-               extraBits = getBits2(numExtraBits);
+            s = huffDecodeExtra(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2, &extraBits);
 
             r = s >> 4;
             s &= 15;

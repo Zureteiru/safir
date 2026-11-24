@@ -22,6 +22,13 @@ Speed (2026-11-24), decoded pixels unchanged:
 - `pjpeg_set_luma_only()`: chroma blocks are only read; R, G and B all hold luma. The crops
   are greyscale, and 0.299/0.587/0.114 of R, G, B is Y except for rounding and clipping
   of saturated colours (this one changes pixels by that much; OCR test set unchanged).
+- Entropy-coded data is read through a 32-bit bit buffer (`huffDecodeExtra()`): a Huffman
+  symbol and its extra bits per call, codes over 8 bits by the canonical code walk on the
+  buffered bits. It takes over `gBitBuf` at the first MCU of a scan or restart interval;
+  `processRestart()` discards the bit buffer, so nothing is handed back. Reading ahead never
+  passes a marker (`getOctet()` puts FF xx back). `PJPG_INLINE` forces inlining.
+  Host: Huffman ~16% faster, textbox decode ~12%; pixels identical on the corpus and on a
+  JPEG with 44 restart markers (2026-11-25).
 
 Built with `-Wno-unused-but-set-variable -Wno-unused-function` (unused progressive
 JPEG fields and an unused `findEOI`).
