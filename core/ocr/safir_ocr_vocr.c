@@ -1298,6 +1298,79 @@ static bool cell_layout_boxes(SafirTextLine *tl, const uint8_t *gray, uint16_t c
     return true;
 }
 
+/* When the cell grid does not fit (proportional text), the CTC boxes stay, but their edges
+ * lean toward one side of the glyph (a CTC peak is not the glyph's centre). Move each edge
+ * between two characters to the emptiest ink column within a quarter of the line height, and
+ * the line's outer edges onto the ink, so a word's box starts where its first glyph does. */
+static void snap_char_edges(SafirTextLine *tl, const uint8_t *gray, uint16_t crop_w, const VocrLine *L,
+                            uint16_t crop_h, SafirRect region) {
+    const unsigned n = tl->char_count;
+    if (n == 0 || L->w < 8 || L->h < 4 || L->w > CELL_MAX_COLS || region.w == 0) return;
+    static uint16_t prof[CELL_MAX_COLS];
+    uint32_t hist[64] = { 0 };
+    for (unsigned y = 0; y < L->h; ++y) {
+        const uint8_t *row = gray + (size_t)(L->y + y) * crop_w + L->x;
+        for (unsigned x = 0; x < L->w; ++x) hist[row[x] >> 2]++;
+    }
+    unsigned bg_bin = 0;
+    for (unsigned bn = 1; bn < 64; ++bn) if (hist[bn] > hist[bg_bin]) bg_bin = bn;
+    const int bg = (int)(bg_bin * 4 + 2), thr = 64;
+    int ink_left = -1, ink_right = -1;
+    for (unsigned x = 0; x < L->w; ++x) {
+        unsigned ink = 0;
+        for (unsigned y = 0; y < L->h; ++y) {
+            int v = gray[(size_t)(L->y + y) * crop_w + L->x + x];
+            if (L->dark ? (bg - v > thr) : (v - bg > thr)) ink++;
+        }
+        prof[x] = (uint16_t)ink;
+        if (ink >= 2) {
+            if (ink_left < 0) ink_left = (int)x;
+            ink_right = (int)x;
+        }
+    }
+    if (ink_left < 0) return;
+
+    /* Edges in line-local crop columns: e[0] = left of char 0, e[i] = between i-1 and i. */
+    int e[SAFIR_MAX_CHARS_PER_LINE + 1];
+    for (unsigned i = 0; i < n; ++i) {
+        const SafirRect *b = &tl->chars[i].screen_box;
+        e[i] = (int)(((int64_t)b->x - region.x) * crop_w / region.w) - (int)L->x;
+    }
+    {
+        const SafirRect *b = &tl->chars[n - 1].screen_box;
+        e[n] = (int)(((int64_t)b->x + b->w - region.x) * crop_w / region.w) - (int)L->x;
+    }
+    const int reach = (int)L->h / 4 > 2 ? (int)L->h / 4 : 2;
+    unsigned moved = 0;
+    for (unsigned i = 1; i < n; ++i) {
+        int best = e[i];
+        unsigned best_ink = UINT32_MAX >> 1, best_d = UINT32_MAX >> 1;
+        const int lo = e[i] - reach > e[i - 1] + 1 ? e[i] - reach : e[i - 1] + 1;
+        const int hi = e[i] + reach < e[i + 1] - 1 ? e[i] + reach : e[i + 1] - 1;
+        for (int x = lo; x <= hi; ++x) {
+            if (x < 0 || x >= (int)L->w) continue;
+            const unsigned d = (unsigned)(x > e[i] ? x - e[i] : e[i] - x);
+            if (prof[x] < best_ink || (prof[x] == best_ink && d < best_d)) {
+                best_ink = prof[x];
+                best_d = d;
+                best = x;
+            }
+        }
+        if (best != e[i]) moved++;
+        e[i] = best;
+    }
+    /* Outer edges: onto the ink when it is near (a stray speck far away is not the text). */
+    if (s_scan_debug) fprintf(stderr, "  snap: %u of %u inner edges moved (line %ux%u@%u,%u)\n", moved, n - 1, L->w, L->h, L->x, L->y);
+    if (abs(e[0] - ink_left) <= (int)L->h && ink_left < e[1]) e[0] = ink_left;
+    if (abs(e[n] - (ink_right + 1)) <= (int)L->h && ink_right + 1 > e[n - 1]) e[n] = ink_right + 1;
+    for (unsigned i = 0; i < n; ++i) {
+        int x0 = e[i] < 0 ? 0 : e[i], x1 = e[i + 1] > (int)L->w ? (int)L->w : e[i + 1];
+        if (x1 <= x0) x1 = x0 + 1;
+        map_crop_box_to_screen(&tl->chars[i], L->x + (unsigned)x0, L->y, (unsigned)(x1 - x0), L->h, crop_w, crop_h,
+                               region);
+    }
+}
+
 /* Turns the greedy CTC path into per-character boxes. Each emitted character is a run
  * of identical non-blank frames; its box spans the midpoints to its neighbours' runs. */
 static void emit_char_boxes(const SafirVocrContext *ctx, SafirTextLine *tl, const uint16_t *best,
@@ -1503,7 +1576,8 @@ static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, u
     tl->char_count = 0;
     tl->dhash = out_result->dhash;
     emit_char_boxes(ctx, tl, best, frames, rw, L, crop_w, crop_h, screen_region, conf);
-    cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region);
+    if (!cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region))
+        snap_char_edges(tl, gray_crop, crop_w, L, crop_h, screen_region);
     /* Dialogue reads at mean CTC confidence >= 0.96 on the fixtures; background art that
      * happens to look like two kana scores ~0.4. */
     /* Junk from HUD digits and art is short ("のウ1り" from "221/221" at 0.745); real short
