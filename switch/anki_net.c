@@ -19,7 +19,8 @@
 
 /* Socket configs, tried in order. One AnkiConnect request is a few KB; the transfer memory
  * libnx takes (about 120 KB, then 40 KB) is given back by safir_net_close(). The first keeps
- * libnx's own UDP sizes and session count, in case the service rejects smaller ones. */
+ * libnx's own UDP sizes and session count, in case the service rejects smaller ones. bsd:u
+ * (libnx's default) comes first: Auto asks for bsd:s, which failed in the overlay. */
 static const SocketInitConfig kSockCfgs[] = {
     {
         .tcp_tx_buf_size = 0x4000,
@@ -30,9 +31,20 @@ static const SocketInitConfig kSockCfgs[] = {
         .udp_rx_buf_size = 0xA500,
         .sb_efficiency = 2,
         .num_bsd_sessions = 3,
-        .bsd_service_type = BsdServiceType_Auto,
+        .bsd_service_type = BsdServiceType_User,
     },
     {
+        .tcp_tx_buf_size = 0x2000,
+        .tcp_rx_buf_size = 0x2000,
+        .tcp_tx_buf_max_size = 0,
+        .tcp_rx_buf_max_size = 0,
+        .udp_tx_buf_size = 0x400,
+        .udp_rx_buf_size = 0x400,
+        .sb_efficiency = 2,
+        .num_bsd_sessions = 1,
+        .bsd_service_type = BsdServiceType_User,
+    },
+    { /* the first build's config: bsd:s first (console: 2001-0114, invalid handle) */
         .tcp_tx_buf_size = 0x2000,
         .tcp_rx_buf_size = 0x2000,
         .tcp_tx_buf_max_size = 0,
@@ -54,7 +66,7 @@ uint32_t safir_net_open(char *diag, size_t cap) {
     if (cap) diag[0] = '\0';
     if (s_open) return 0;
     s_cancel = false;
-    Result rc = 0;
+    Result rc = 0, first = 0;
     size_t used = 0;
     for (size_t i = 0; i < sizeof(kSockCfgs) / sizeof(kSockCfgs[0]); ++i) {
         rc = socketInitialize(&kSockCfgs[i]);
@@ -67,8 +79,9 @@ uint32_t safir_net_open(char *diag, size_t cap) {
             s_open = true;
             return 0;
         }
+        if (first == 0) first = rc;
     }
-    return rc;
+    return first; /* the later tries can fail only because the first left a bad state */
 }
 
 int safir_net_wifi(void) {
