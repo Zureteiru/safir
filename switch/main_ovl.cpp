@@ -1522,6 +1522,20 @@ static s32 text_w(tsl::gfx::Renderer *r, const char *t, float size) {
     return (s32)r->drawString(t, false, 0, 0, size, kNone).first;
 }
 
+/* t cut to max_w pixels with a trailing "…" (whole UTF-8 characters only). */
+static std::string fit_text(tsl::gfx::Renderer *r, const char *t, float size, s32 max_w) {
+    std::string s = t ? t : "";
+    if (max_w <= 0 || text_w(r, s.c_str(), size) <= max_w) return s;
+    const s32 ell = text_w(r, "…", size);
+    while (!s.empty()) {
+        size_t cut = s.size() - 1;
+        while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
+        s.erase(cut);
+        if (text_w(r, s.c_str(), size) + ell <= max_w) break;
+    }
+    return s + "…";
+}
+
 /* "1) a; b 2) c" -> one sense per line. */
 static std::string senses_on_lines(const std::string &gloss) {
     std::string out;
@@ -1954,13 +1968,16 @@ private:
         r->drawString("Safir settings", false, kPad, y + 26, kBodyFont, a(kAccent));
         y += 38;
         for (int i = 0; i < SET_ROWS; ++i) {
-            char label[96], value[48];
+            char label[96], value[200];
             setting_text(i, label, sizeof(label), value, sizeof(value));
             if (i == s_set_row) r->drawRect(0, y, W, row_h, a(kStrip));
             if (i == s_set_row) r->drawRect(0, y, 4, row_h, a(kAccent));
-            r->drawString(label, false, kPad, y + 21, kSmallFont, a(i == s_set_row ? kText : kGloss), W - 160);
-            s32 vw = text_w(r, value, kSmallFont);
-            r->drawString(value, false, W - kPad - vw, y + 21, kSmallFont, a(kReading));
+            /* Value: right-aligned, at most half the row; the label gets what is left. */
+            const std::string v = fit_text(r, value, kSmallFont, (W - 2 * kPad) / 2);
+            const s32 vw = text_w(r, v.c_str(), kSmallFont);
+            const std::string l = fit_text(r, label, kSmallFont, W - 2 * kPad - vw - 12);
+            r->drawString(l.c_str(), false, kPad, y + 21, kSmallFont, a(i == s_set_row ? kText : kGloss));
+            r->drawString(v.c_str(), false, W - kPad - vw, y + 21, kSmallFont, a(kReading));
             y += row_h;
         }
         y += 8;
@@ -2067,7 +2084,17 @@ private:
         word_text_block(w, &bx0, &by0, &bx1, &by1);
         const s32 want = fixed + std::min<s32>(total, 3) * kGlossLine;
         s32 anchor_top = by0, anchor_bottom = by1;
-        if (std::max(720 - (by1 + 8), by0 - 8) < want) { anchor_top = w.y0; anchor_bottom = w.y1; }
+        /* A tall block (a full-screen scan of a menu or a page of text) would push the popup
+         * far from the word: then only the word's own line is kept clear. */
+        const s32 line_h = std::max<s32>(16, w.y1 - w.y0);
+        if (by1 - by0 > 4 * line_h) {
+            anchor_top = w.y0; anchor_bottom = w.y1;
+            if (w.line < s_line_box_n) {
+                anchor_top = std::min<s32>(anchor_top, s_line_box[w.line][1]);
+                anchor_bottom = std::max<s32>(anchor_bottom, s_line_box[w.line][3]);
+            }
+        }
+        if (std::max(720 - (anchor_bottom + 8), anchor_top - 8) < want) { anchor_top = w.y0; anchor_bottom = w.y1; }
         s32 room_below = 720 - (anchor_bottom + 8), room_above = anchor_top - 8;
         bool prefer_above = (anchor_top + anchor_bottom) / 2 > 360;
         bool above = prefer_above ? (room_above >= want || room_above > room_below)
