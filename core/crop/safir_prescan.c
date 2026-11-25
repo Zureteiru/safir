@@ -153,14 +153,19 @@ SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uin
 
     if (p->have_ocr && p->last_diff_to_ocr < need) return SAFIR_PRESCAN_NONE; /* same text as cached */
     /* Still typing out / animating; an animation that never stops gets scanned after a while. */
-    if (p->stable_polls < 1 && (p->differs_since_ms == 0 || now_ms - p->differs_since_ms < SAFIR_PRESCAN_SETTLE_MS))
+    const bool still = p->stable_polls >= SAFIR_PRESCAN_STILL_POLLS;
+    if (!still && (p->differs_since_ms == 0 || now_ms - p->differs_since_ms < SAFIR_PRESCAN_SETTLE_MS))
         return SAFIR_PRESCAN_NONE;
     /* min_gap_ms holds back screens that never stop moving. A new picture that has come to
      * rest is read after at most SAFIR_PRESCAN_STILL_GAP_MS (console 2026-11-24: a scan of
      * the blank transition found no text, and the line that followed half a second later
      * waited behind a 5 s gap, so opening Safir scanned it again). */
     uint32_t gap = min_gap_ms;
-    if (p->stable_polls >= 1 && gap > SAFIR_PRESCAN_STILL_GAP_MS) gap = SAFIR_PRESCAN_STILL_GAP_MS;
+    if (still) {
+        const unsigned k = p->empty_streak > 1 ? (p->empty_streak - 1u > 3u ? 3u : p->empty_streak - 1u) : 0u;
+        const uint32_t still_gap = SAFIR_PRESCAN_STILL_GAP_MS << k;
+        if (gap > still_gap) gap = still_gap;
+    }
     if (p->have_ocr && now_ms - p->last_ocr_ms < gap) return SAFIR_PRESCAN_NONE;
     return SAFIR_PRESCAN_RUN_OCR;
 }
@@ -172,6 +177,12 @@ void safir_prescan_mark_ocr(SafirPrescan *p, uint64_t now_ms) {
     p->last_ocr_ms = now_ms;
     p->last_diff_to_ocr = 0;
     p->differs_since_ms = 0;
+}
+
+void safir_prescan_note_result(SafirPrescan *p, bool found_text) {
+    if (!p) return;
+    if (found_text) p->empty_streak = 0;
+    else if (p->empty_streak < 255) p->empty_streak++;
 }
 
 bool safir_prescan_cache_valid(const SafirPrescan *p, uint64_t now_ms, uint32_t max_age_ms) {

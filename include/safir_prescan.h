@@ -52,6 +52,7 @@ typedef struct SafirPrescan {
     uint16_t mx0, my0, mx1, my1;
     bool have_mask;
     uint64_t differs_since_ms;      /* first poll that differed from the cached scan (0: none) */
+    uint8_t empty_streak;           /* scans in a row that found no text (safir_prescan_note_result) */
 } SafirPrescan;
 
 void safir_prescan_reset(SafirPrescan *p);
@@ -60,11 +61,14 @@ void safir_prescan_reset(SafirPrescan *p);
 uint32_t safir_prescan_change_cells(size_t n);
 
 /* Feeds one poll's thumbnail. Returns RUN_OCR when the picture differs from the cached scan's,
- * has stopped changing (or kept changing for SAFIR_PRESCAN_SETTLE_MS: an animated screen),
+ * has stopped changing for SAFIR_PRESCAN_STILL_POLLS polls (or kept changing for SAFIR_PRESCAN_SETTLE_MS: an animated screen),
  * and the last OCR is at least min_gap_ms old (SAFIR_PRESCAN_STILL_GAP_MS at most when the
  * picture has stopped changing; the longer gaps are for screens that never do). */
 #define SAFIR_PRESCAN_SETTLE_MS 1200u
 #define SAFIR_PRESCAN_STILL_GAP_MS 600u
+/* Polls in a row that must match: one still poll was a pause in typewriter text (console
+ * 2026-11-25: a half-typed line was read, the full one a second later). */
+#define SAFIR_PRESCAN_STILL_POLLS 2u
 SafirPrescanAction safir_prescan_step(SafirPrescan *p, const uint8_t *thumb, uint16_t w, uint16_t h, uint64_t now_ms,
                                       uint32_t min_gap_ms);
 
@@ -73,6 +77,10 @@ void safir_prescan_set_text_area(SafirPrescan *p, uint16_t x0, uint16_t y0, uint
 
 /* The scan triggered by the last step() succeeded: its picture is now the cached one. */
 void safir_prescan_mark_ocr(SafirPrescan *p, uint64_t now_ms);
+
+/* After a scan: did it find text? Scans in a row that found none (scene changes in gameplay)
+ * double the still gap each time from the second on, up to 8x. */
+void safir_prescan_note_result(SafirPrescan *p, bool found_text);
 
 /* On open: does the cached scan still match the screen? True when the last poll is at most
  * max_age_ms old and matched the cached scan's picture. */

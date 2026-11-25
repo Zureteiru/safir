@@ -113,6 +113,20 @@ static bool s_no_text_retried = false;
 
 /* Result of the current scan (~16 KB, off the stack). */
 static SafirOcrResult s_ocr_res;
+/* The last OCR's screenshot (FNV-1a fingerprint, size, region): a scan of the same picture
+ * reuses s_ocr_res instead of decoding and recognizing it again (console 2026-11-25: an
+ * unchanged menu took 1.1 s twice). */
+static bool s_prev_ocr_ok = false;
+static uint32_t s_prev_ocr_fp = 0;
+static size_t s_prev_ocr_size = 0;
+static SafirRect s_prev_ocr_rect;
+static unsigned s_prev_ocr_scan = 0;
+static bool s_same_picture = false; /* the last scan's screenshot equalled the scan before's */
+static bool s_same_retried = false;
+/* A foreground scan is split around one drawn frame: the screenshot, then (after a frame that
+ * shows "Scanning...") decoding, OCR and the dictionary. Without it the overlay showed nothing
+ * for the whole scan. */
+static bool s_scan_mid = false;
 /* The last scan's whole screen at 1/8 scale (160x90 grey), for the textbox editor's map. */
 static uint8_t s_scan_thumb[160 * 90];
 static bool s_scan_thumb_ok = false;
@@ -686,7 +700,8 @@ static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nline
             lb[3] = std::max<s32>(lb[3], b.y + b.h);
         }
         s_scan_lines.push_back(std::move(cps));
-        if (tl->char_count > 0 && s_line_box_n < SAFIR_MAX_LINES_PER_BOX) {
+        if (s_line_box_n < SAFIR_MAX_LINES_PER_BOX) { /* indexed like the lines (ScanWord::line) */
+            if (tl->char_count == 0) lb[0] = lb[1] = lb[2] = lb[3] = 0;
             memcpy(s_line_box[s_line_box_n++], lb, sizeof(lb));
         }
         if (!s_dict_loaded) continue;
@@ -735,29 +750,28 @@ static void set_result_pill(unsigned nlines, const char *prefix, const char *tim
     }
 }
 
-static void run_scan_now_inner(void);
 
 static void start_scan_after(int frames);
 static void start_scan(void);
 
-static void run_scan_now_body(void);
+static bool run_scan_now_body(bool split);
+static void run_scan_finish(void);
 
 /* Runs on the UI thread after the layer has been transparent for a few frames. With
- * share_popup_memory=1 the popup's framebuffers are the model memory for the scan's length. */
-static void run_scan_now(void) {
-    if (!s_share_fb) {
-        run_scan_now_body();
-        return;
-    }
+ * share_popup_memory=1 the popup's framebuffers are the model memory for the scan's length.
+ * Returns true when the scan stopped after the screenshot (s_scan_mid): the next update()
+ * finishes it with run_scan_finish(), after one frame showing "Scanning...". */
+static bool run_scan_now(void) {
+    if (!s_share_fb) return run_scan_now_body(true);
     size_t fb_bytes = 0;
     void *fb = tsl::gfx::Renderer::lendFramebuffers(&fb_bytes);
     if (!fb) {
         set_pill("Could not borrow the popup memory for the scan");
         snprintf(s_detail, sizeof(s_detail), "Set share_popup_memory=0 in sdmc:/config/safir/config.ini.");
-        return;
+        return false;
     }
     safir_ocr_vocr_set_model_memory(fb, fb_bytes);
-    run_scan_now_body();
+    run_scan_now_body(false);
     /* The drawing about to reuse this memory must not be read as a model: mark it lent; the
      * next scan re-reads the model from the SD card, as after every screenshot. */
     if (s_switch_ocr && s_ocr_loaded) {
@@ -765,9 +779,25 @@ static void run_scan_now(void) {
         (void)safir_ocr_vocr_lend_weights(s_switch_ocr, &dummy);
     }
     tsl::gfx::Renderer::returnFramebuffers();
+    return false;
 }
 
-static void run_scan_now_body(void) {
+static bool scan_capture(void);
+static void scan_process(void);
+
+static void finish_scan_body(void) {
+    release_capture_buffers();
+    evlog("scan #%u: done, %zu words, pill \"%s\"", (unsigned)s_scan_no, s_scan_words.size(), s_pill);
+    evlog_hold(false);
+}
+
+static void run_scan_finish(void) {
+    s_scan_mid = false;
+    scan_process();
+    finish_scan_body();
+}
+
+static bool run_scan_now_body(bool split) {
     load_assets_if_needed();
     release_scan_state();
     s_detail[0] = '\0';
@@ -783,29 +813,52 @@ static void run_scan_now_body(void) {
         snprintf(s_detail, sizeof(s_detail), "%s\nIn Settings (\uE0A2), switch the OCR model to Small or turn off instant scans.", s_heap_note);
         evlog("scan #%u: no memory for the capture block", (unsigned)s_scan_no);
         evlog_hold(false);
-        return;
+        return false;
     }
     note_heap_low("local OCR, capture buffers held");
-    run_scan_now_inner();
-    release_capture_buffers();
-    evlog("scan #%u: done, %zu words, pill \"%s\"", (unsigned)s_scan_no, s_scan_words.size(), s_pill);
-    evlog_hold(false);
+    if (!scan_capture()) {
+        finish_scan_body();
+        return false;
+    }
+    if (split) {
+        s_scan_mid = true;
+        set_pill("Scanning\u2026");
+        return true;
+    }
+    scan_process();
+    finish_scan_body();
+    return false;
 }
 
 static u32 ms_since(u64 t0) {
     return (u32)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL);
 }
 
-static void run_scan_now_inner(void) {
+/* Between scan_capture() and scan_process() (possibly one frame apart). */
+struct ScanCtx {
+    SafirRect rect;
+    uint16_t crop_w, crop_h;
+    size_t num_pixels;
+    u64 scan_t0;
+    uint8_t *crop_gray;
+    void *jpeg_buf;
+    size_t lent_bytes;
+    Result rc;
+    u32 capture_ms;
+};
+static ScanCtx s_sc;
+
+/* The screenshot, into the model's memory. False: no screenshot was attempted (pill set). */
+static bool scan_capture(void) {
 
     if (R_FAILED(s_rc_capssc)) {
         set_pill("caps:sc init failed rc=0x%x", (unsigned)s_rc_capssc);
-        return;
+        return false;
     }
     if (!s_ocr_loaded) {
         set_pill("OCR model not loaded");
         snprintf(s_detail, sizeof(s_detail), "%s\n%s", s_ocr_status, s_dict_status);
-        return;
+        return false;
     }
 
     SafirRect rect = s_scan_rect;
@@ -823,7 +876,7 @@ static void run_scan_now_inner(void) {
                  "Set a smaller region in sdmc:/config/safir/games.ini.",
                  crop_w, crop_h, num_pixels, "too small",
                  safir_pool_capacity(POOL_OCR_SCRATCH));
-        return;
+        return false;
     }
 
     /* The JPEG goes into the model's memory, which is re-read right after decoding. */
@@ -834,6 +887,21 @@ static void run_scan_now_inner(void) {
     Result rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
     safir_capture_set_decode(true);
     const u32 capture_ms = ms_since(scan_t0); /* screenshot (+ stale retake) */
+    s_sc = ScanCtx{ rect, crop_w, crop_h, num_pixels, scan_t0, crop_gray, jpeg_buf, lent_bytes, rc, capture_ms };
+    return true;
+}
+
+/* Decode, OCR and dictionary for the screenshot scan_capture() took. */
+static void scan_process(void) {
+    const SafirRect rect = s_sc.rect;
+    const uint16_t crop_w = s_sc.crop_w, crop_h = s_sc.crop_h;
+    const size_t num_pixels = s_sc.num_pixels;
+    const u64 scan_t0 = s_sc.scan_t0;
+    uint8_t *const crop_gray = s_sc.crop_gray;
+    void *const jpeg_buf = s_sc.jpeg_buf;
+    const size_t lent_bytes = s_sc.lent_bytes;
+    Result rc = s_sc.rc;
+    const u32 capture_ms = s_sc.capture_ms;
     bool one_pass = false;
     u32 plan_ms = 0;
 
@@ -845,6 +913,10 @@ static void run_scan_now_inner(void) {
     int plan_rc = -100;
     const uint8_t *jpeg = nullptr;
     size_t jpeg_size = 0;
+    bool reuse = false;
+    bool have_fp = false;
+    uint32_t pic_fp = 0;
+    s_same_picture = false;
     if (R_SUCCEEDED(rc) && safir_capture_last_jpeg(&jpeg, &jpeg_size)) {
         /* Which picture this scan read: a fingerprint in events.log on every scan (the same
          * value twice in a row = the same screenshot), and with save_scans=1 the file itself
@@ -866,6 +938,19 @@ static void run_scan_now_inner(void) {
             evlog("scan #%u: screenshot %zu B, fingerprint %08x", (unsigned)s_scan_no, jpeg_size, (unsigned)fp);
         }
         if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
+        static uint32_t s_last_pic_fp = 0;
+        static size_t s_last_pic_size = 0;
+        s_same_picture = fp == s_last_pic_fp && jpeg_size == s_last_pic_size;
+        s_last_pic_fp = fp;
+        s_last_pic_size = jpeg_size;
+        have_fp = true;
+        pic_fp = fp;
+        reuse = s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
+                rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h;
+        if (reuse) evlog("scan #%u: same screenshot as scan #%u: its OCR result is reused", (unsigned)s_scan_no,
+                         s_prev_ocr_scan);
+    }
+    if (R_SUCCEEDED(rc) && jpeg && !reuse) {
         size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
         const u64 plan_t0 = armGetSystemTick();
         /* Caps:sc JPEGs have no restart markers, so every decode reads the file from the top.
@@ -926,10 +1011,12 @@ static void run_scan_now_inner(void) {
     s_capture_failures = 0;
 
     SafirOcrResult &ocr_res = s_ocr_res; /* one 16 KB buffer in .bss */
-    memset(&ocr_res, 0, sizeof(ocr_res));
     bool recognized = false;
     const u64 ocr_t0 = armGetSystemTick();
-    if (plan_rc == 0) {
+    if (reuse) {
+        recognized = true; /* s_ocr_res still holds that scan's lines */
+        plan_rc = 0;
+    } else if (memset(&ocr_res, 0, sizeof(ocr_res)), plan_rc == 0) {
         recognized = safir_ocr_vocr_recognize_plan(s_switch_ocr, crop_gray, &plan, &ocr_res);
         write_scan_log(&plan, recognized ? ocr_res.line_count : 0u);
     } else {
@@ -940,6 +1027,13 @@ static void run_scan_now_inner(void) {
     }
 
     const u32 ocr_ms = ms_since(ocr_t0);
+    if (!reuse) {
+        s_prev_ocr_ok = recognized && have_fp;
+        s_prev_ocr_fp = pic_fp;
+        s_prev_ocr_size = jpeg_size;
+        s_prev_ocr_rect = rect;
+        s_prev_ocr_scan = s_scan_no;
+    }
     unsigned nlines = recognized ? ocr_res.line_count : 0;
     const u64 dict_t0 = armGetSystemTick();
     const uint32_t pages0 = safir_dict_page_reads(&s_switch_dict);
@@ -1008,21 +1102,28 @@ static u32 prescan_poll(void) {
     const u32 gap = s_pre.have_mask ? 600 : s_pre_ready ? 1200 : 5000;
     if (safir_prescan_step(&s_pre, s_pre_thumb, tw, th, t, gap) == SAFIR_PRESCAN_RUN_OCR) {
         s_pre_ready = false;
-        evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
-              (unsigned)s_pre_polls);
-        run_scan_now_body(); /* captures again and re-reads the model before the OCR */
+        if (s_pre.last_diff_to_ocr == 0xFFFFFFFFu)
+            evlog("instant scan: first picture (poll %u): scanning", (unsigned)s_pre_polls);
+        else
+            evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
+                  (unsigned)s_pre_polls);
+        run_scan_now_body(false); /* captures again and re-reads the model before the OCR */
         evlog("instant scan: %zu words, model re-read in %u ms", s_scan_words.size(), (unsigned)s_reload_ms);
         safir_prescan_mark_ocr(&s_pre, now_ms()); /* also when no text: do not rescan the same picture */
         s_pre_ready = !s_scan_words.empty();
+        safir_prescan_note_result(&s_pre, s_pre_ready); /* scans that find nothing back off */
         /* Watch only where the text is (plus two cells), so animation beside it is ignored. */
         int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        bool any_box = false;
         for (unsigned k = 0; k < s_line_box_n; ++k) {
+            if (s_line_box[k][2] == 0) continue; /* a line with no characters */
+            any_box = true;
             x0 = std::min<int>(x0, s_line_box[k][0]);
             y0 = std::min<int>(y0, s_line_box[k][1]);
             x1 = std::max<int>(x1, s_line_box[k][2]);
             y1 = std::max<int>(y1, s_line_box[k][3]);
         }
-        if (s_pre_ready && s_line_box_n > 0) {
+        if (s_pre_ready && any_box) {
             const int cx0 = std::max(0, (x0 - (int)s_scan_rect.x) / 8 - 2);
             const int cy0 = std::max(0, (y0 - (int)s_scan_rect.y) / 8 - 2);
             const int cx1 = std::min<int>(tw, (x1 - (int)s_scan_rect.x + 7) / 8 + 2);
@@ -1038,7 +1139,7 @@ static u32 prescan_poll(void) {
 static void prescan_thread(void *) {
     while (!s_pre_quit) {
         u32 wait_ms = 500;
-        if (s_instant && s_pre_state && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded) {
+        if (s_instant && s_pre_state && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded && !s_scan_mid) {
             mutexLock(&s_engine_mx);
             if (!s_pre_fg && !s_pre_quit) wait_ms = prescan_poll();
             mutexUnlock(&s_engine_mx);
@@ -1642,6 +1743,7 @@ static void word_text_block(const ScanWord &w, s32 *bx0, s32 *by0, s32 *bx1, s32
         grew = false;
         for (unsigned k = 0; k < s_line_box_n; ++k) {
             const s32 *l = s_line_box[k];
+            if (l[2] == 0) continue;                                                      /* empty line */
             if (l[0] >= *bx0 && l[1] >= *by0 && l[2] <= *bx1 && l[3] <= *by1) continue; /* inside */
             const s32 lh = std::max<s32>(8, l[3] - l[1]);
             bool over_x = l[0] < *bx1 && l[2] > *bx0;
@@ -1886,7 +1988,12 @@ public:
     void draw_locked(tsl::gfx::Renderer *r) {
         r->clearScreen();
         s_pop_w = s_pop_h = 0;
-        if (s_capture_countdown > 0) return; /* keep the layer empty: it is in the screenshot */
+        if (s_capture_countdown > 0) {
+            /* Keep the layer empty (it is in the screenshot) and park it where the status pill
+             * goes, so the "Scanning..." frame after the screenshot needs no move. */
+            move_layer(r, (1280 - tsl::cfg::FramebufferWidth) / 2, 6);
+            return;
+        }
 
         if (s_edit) {
             draw_editor(r);
@@ -2223,6 +2330,8 @@ static void start_scan(void) {
     start_scan_after(kBlankFramesBeforeCapture);
 }
 
+static u64 s_last_update_end = 0; /* update()'s end tick, for reopen detection */
+
 class PopupGui : public tsl::Gui {
 public:
     virtual tsl::elm::Element* createUI() override {
@@ -2236,6 +2345,11 @@ public:
     }
 
     void update_locked() {
+        if (s_scan_mid) { /* the "Scanning..." frame is on screen: decode, OCR, dictionary */
+            run_scan_finish();
+            after_scan();
+            return; /* after_scan() took the end tick: a long scan is not a reopen */
+        }
         {
             char m[160];
             if (anki_poll(m, sizeof(m))) {
@@ -2252,7 +2366,6 @@ public:
          * The tick is taken at the END of update(), so a 400 ms scan inside it never counts.
          * A gap alone could also be one slow frame (a cold dictionary read on a slow card), so
          * it counts from 100 ms only after an onHide; without one it must be 2 s. */
-        static u64 s_last_update_end = 0;
         static bool s_hidden_since_scan = false;
         const u64 now = armGetSystemTick();
         if (s_hide_count != s_hide_logged) {
@@ -2298,6 +2411,7 @@ public:
             s_capture_countdown = 0; /* a countdown left from before the close must not block it */
             s_scan_is_on_show = true;
             s_no_text_retried = false;
+            s_same_retried = false;
             start_scan_after(kFramesBeforeFirstCapture);
         }
         if (s_capture_countdown > 0) {
@@ -2305,7 +2419,17 @@ public:
             if (s_capture_countdown == 0) {
                 /* The previous frames presented a transparent layer, so the capture
                  * contains only the game. */
-                run_scan_now();
+                if (!run_scan_now()) after_scan();
+            }
+        }
+        s_last_update_end = armGetSystemTick();
+    }
+
+    /* After a scan (whole, or finished by run_scan_finish): selection, textbox suggestion,
+     * retries. */
+    void after_scan() {
+        {
+            {
                 s_entries_for = -1;
                 if (!s_scan_words.empty()) select_word(0);
                 if (s_suggest_after_scan && s_capture_failures == 0) {
@@ -2345,6 +2469,15 @@ public:
                     evlog("capture retry %d of %d in %d frames", s_capture_failures, kMaxAutoRetries, wait);
                     start_scan_after(wait);
                     copy_utf8_trunc(s_pill, sizeof(s_pill), keep); /* keep the codes visible */
+                } else if (s_same_picture && s_scan_is_on_show && !s_same_retried) {
+                    /* Reopening sometimes got the previous screenshot again although the screen
+                     * had changed (album, menus; console 2026-11-25): one more capture later. */
+                    s_same_retried = true;
+                    char keep[sizeof(s_pill)];
+                    copy_utf8_trunc(keep, sizeof(keep), s_pill);
+                    evlog("same screenshot on open: one retry in 20 frames");
+                    start_scan_after(20);
+                    copy_utf8_trunc(s_pill, sizeof(s_pill), keep);
                 } else if (s_no_text && s_scan_is_on_show && !s_no_text_retried) {
                     /* Opening during a screen transition can catch a frame with no text yet. */
                     s_no_text_retried = true;
@@ -2377,7 +2510,7 @@ public:
             evlog("keys %s%s%s%s (popup %s, countdown %d)", (keysDown & HidNpadButton_B) ? "B " : "",
                   (keysDown & HidNpadButton_ZL) ? "ZL " : "", (keysDown & HidNpadButton_ZR) ? "ZR " : "",
                   (keysDown & HidNpadButton_Y) ? "Y " : "", s_popup ? "open" : "closed", s_capture_countdown);
-        if (s_capture_countdown > 0) return !(keysDown & HidNpadButton_B); /* B still closes */
+        if (s_capture_countdown > 0 || s_scan_mid) return !(keysDown & HidNpadButton_B); /* B still closes */
 
         if (s_edit) {
             if (keysDown & HidNpadButton_B) { s_edit = false; return true; }
