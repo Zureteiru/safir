@@ -122,7 +122,6 @@ static size_t s_prev_ocr_size = 0;
 static SafirRect s_prev_ocr_rect;
 static unsigned s_prev_ocr_scan = 0;
 static bool s_same_picture = false; /* the last scan's screenshot equalled the scan before's */
-static bool s_same_retried = false;
 /* A foreground scan is split around one drawn frame: the screenshot, then (after a frame that
  * shows "Scanning...") decoding, OCR and the dictionary. Without it the overlay showed nothing
  * for the whole scan. */
@@ -945,7 +944,12 @@ static void scan_process(void) {
         s_last_pic_size = jpeg_size;
         have_fp = true;
         pic_fp = fp;
-        reuse = s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
+        if (s_same_picture && s_scan_is_on_show)
+            evlog("scan #%u: same screenshot as the last scan, on open (layer at %u,%u)", (unsigned)s_scan_no,
+                  (unsigned)tsl::cfg::LayerPosX, (unsigned)tsl::cfg::LayerPosY);
+        /* Not on open: reopening sometimes returns the previous screenshot although the screen
+         * changed (album, menus; console 2026-11-25), and that one must not be served faster. */
+        reuse = !s_scan_is_on_show && s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
                 rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h;
         if (reuse) evlog("scan #%u: same screenshot as scan #%u: its OCR result is reused", (unsigned)s_scan_no,
                          s_prev_ocr_scan);
@@ -1141,7 +1145,7 @@ static void prescan_thread(void *) {
         u32 wait_ms = 500;
         if (s_instant && s_pre_state && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded && !s_scan_mid) {
             mutexLock(&s_engine_mx);
-            if (!s_pre_fg && !s_pre_quit) wait_ms = prescan_poll();
+            if (!s_pre_fg && !s_pre_quit && !s_scan_mid) wait_ms = prescan_poll();
             mutexUnlock(&s_engine_mx);
         }
         waitSingle(waiterForUEvent(&s_pre_wake), (u64)wait_ms * 1000000ULL);
@@ -2411,7 +2415,6 @@ public:
             s_capture_countdown = 0; /* a countdown left from before the close must not block it */
             s_scan_is_on_show = true;
             s_no_text_retried = false;
-            s_same_retried = false;
             start_scan_after(kFramesBeforeFirstCapture);
         }
         if (s_capture_countdown > 0) {
@@ -2469,15 +2472,6 @@ public:
                     evlog("capture retry %d of %d in %d frames", s_capture_failures, kMaxAutoRetries, wait);
                     start_scan_after(wait);
                     copy_utf8_trunc(s_pill, sizeof(s_pill), keep); /* keep the codes visible */
-                } else if (s_same_picture && s_scan_is_on_show && !s_same_retried) {
-                    /* Reopening sometimes got the previous screenshot again although the screen
-                     * had changed (album, menus; console 2026-11-25): one more capture later. */
-                    s_same_retried = true;
-                    char keep[sizeof(s_pill)];
-                    copy_utf8_trunc(keep, sizeof(keep), s_pill);
-                    evlog("same screenshot on open: one retry in 20 frames");
-                    start_scan_after(20);
-                    copy_utf8_trunc(s_pill, sizeof(s_pill), keep);
                 } else if (s_no_text && s_scan_is_on_show && !s_no_text_retried) {
                     /* Opening during a screen transition can catch a frame with no text yet. */
                     s_no_text_retried = true;
