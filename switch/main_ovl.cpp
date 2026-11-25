@@ -2504,7 +2504,11 @@ public:
             evlog("keys %s%s%s%s (popup %s, countdown %d)", (keysDown & HidNpadButton_B) ? "B " : "",
                   (keysDown & HidNpadButton_ZL) ? "ZL " : "", (keysDown & HidNpadButton_ZR) ? "ZR " : "",
                   (keysDown & HidNpadButton_Y) ? "Y " : "", s_popup ? "open" : "closed", s_capture_countdown);
-        if (s_capture_countdown > 0 || s_scan_mid) return !(keysDown & HidNpadButton_B); /* B still closes */
+        if (s_capture_countdown > 0 || s_scan_mid) {
+            /* B still hides; hide() rather than goBack(): goBack() unloads to the Tesla menu. */
+            if (keysDown & HidNpadButton_B) tsl::Overlay::get()->hide();
+            return true;
+        }
 
         if (s_edit) {
             if (keysDown & HidNpadButton_B) { s_edit = false; return true; }
@@ -2552,7 +2556,10 @@ public:
 
         if (keysDown & HidNpadButton_B) {
             if (s_popup) { s_popup = false; return true; }
-            return false; /* libtesla hides the overlay: back to the game */
+            /* Hide, back to the game. Returning false would make libtesla call goBack(),
+             * which unloads safir to the Tesla menu when Tesla launched it. */
+            tsl::Overlay::get()->hide();
+            return true;
         }
         if (keysDown & HidNpadButton_Y) { s_capture_failures = 0; start_scan(); return true; }
         if ((keysDown & HidNpadButton_Minus) && s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size() &&
