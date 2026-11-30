@@ -210,7 +210,7 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
 
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/safir.nacp
-        COMMAND ${NX_NACPTOOL_EXE} --create "Safir" "jenduis" "0.2.0" ${CMAKE_CURRENT_BINARY_DIR}/safir.nacp
+        COMMAND ${NX_NACPTOOL_EXE} --create "Safir" "jenduis" "0.3.0" ${CMAKE_CURRENT_BINARY_DIR}/safir.nacp
         COMMENT "Creating safir.nacp"
     )
 

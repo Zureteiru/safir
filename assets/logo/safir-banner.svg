@@ -35,7 +35,7 @@
 <!-- right: header strip -->
 <g class="mono" font-size="13" fill="#8A8F9C">
   <text x="540" y="56">ENTRY 001 // LEXICON</text>
-  <text x="1220" y="56" text-anchor="end">JP→EN · NX-OVL · v0.2</text>
+  <text x="1220" y="56" text-anchor="end">JP→EN · NX-OVL · v0.3</text>
 </g>
 <path d="M540 72H1220" stroke="#2A2D36" stroke-width="2"/>
 
