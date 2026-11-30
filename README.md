@@ -5,13 +5,13 @@
 **A Japanese pop-up dictionary for visual novels on the Nintendo Switch.** Press **ZL+ZR** in a game: Safir reads the Japanese text on screen and lets you look up every word in JMdict. Everything runs on the console, offline.
 
 > [!WARNING]
-> **v0.3, early and rough, and written primarily by AI** (Claude, through Claude Code), tested by a human on one console. It misreads or misses text in some games. Read [Known Issues](https://github.com/Zureteiru/safir/wiki/Known-Issues) before you install it.
+> **v0.31, early and rough, and written primarily by AI** (Claude, through Claude Code), tested by a human on one console. It misreads or misses text in some games. Read [Known Issues](https://github.com/Zureteiru/safir/wiki/Known-Issues) before you install it.
 
 ## Quick start
 
 You need **Atmosphère** with **nx-ovlloader** (Tesla menu) or **Ultrahand**, and the default **4 MB** overlay memory.
 
-1. Download `safir-v0.3-sd.zip` from [Releases](../../releases) and unzip it to the root of your SD card.
+1. Download `safir-v0.31-sd.zip` from [Releases](../../releases) and unzip it to the root of your SD card.
 2. Restart the console. Open **Safir** once from the overlay menu.
 3. Go back to your game and press **ZL+ZR**.
 4. Move between words with the **D-pad**, press **A** for the dictionary popup, and **B** to go back to the game.

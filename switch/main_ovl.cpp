@@ -1477,6 +1477,70 @@ static void load_scan_combo(void) {
     copy_utf8_trunc(s_scan_combo_name, sizeof(s_scan_combo_name), combo.c_str());
 }
 
+/* First-start tutorial. It shows until the user finishes or skips it; then a marker file
+ * keeps it off. Delete the file to see the tutorial again. */
+static const char *kTutorialDonePath = "sdmc:/config/safir/tutorial_done";
+static const int kTutorialPages = 4;
+static int s_tutorial_page = -1; /* -1 = off */
+
+static void load_tutorial_state(void) {
+    FILE *f = fopen(kTutorialDonePath, "r");
+    if (f) fclose(f);
+    s_tutorial_page = f ? -1 : 0;
+}
+
+static void finish_tutorial(void) {
+    s_tutorial_page = -1;
+    mkdir("sdmc:/config", 0777);
+    mkdir("sdmc:/config/safir", 0777);
+    FILE *f = fopen(kTutorialDonePath, "w");
+    if (f) {
+        fputs("Delete this file to see the Safir tutorial again.\n", f);
+        fclose(f);
+    }
+}
+
+static const char *tutorial_title(int page) {
+    static const char *kTitles[kTutorialPages] = { "Welcome to Safir", "Pick a word", "Read the popup",
+                                                   "More controls" };
+    return kTitles[page];
+}
+
+static std::string tutorial_body(int page) {
+    char buf[512];
+    switch (page) {
+    case 0:
+        snprintf(buf, sizeof(buf),
+                 "Safir reads the Japanese text on the game screen and shows dictionary entries for its words. "
+                 "Each time Safir opens, it scans the screen.\n"
+                 "In a game, press %s to open Safir and scan. Press %s again to go back to the game.",
+                 s_scan_combo_name, s_scan_combo_name);
+        break;
+    case 1:
+        snprintf(buf, sizeof(buf),
+                 ": previous/next word.\n"
+                 ": previous/next line.\n"
+                 "Touch a word to select it.\n"
+                 ": open or close the dictionary popup.");
+        break;
+    case 2:
+        snprintf(buf, sizeof(buf),
+                 " or right stick left/right: previous/next dictionary entry.\n"
+                 " or right stick up/down: scroll the meanings.\n"
+                 "Tap the popup: next entry.\n"
+                 ": add the word to Anki.");
+        break;
+    default:
+        snprintf(buf, sizeof(buf),
+                 ": scan the screen again.\n"
+                 ": settings (OCR model, textbox region, Anki PC).\n"
+                 ": close the popup, or go back to the game.\n"
+                 ": unload Safir.");
+        break;
+    }
+    return buf;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Popup UI                                                                  */
 /* ------------------------------------------------------------------------- */
@@ -1999,7 +2063,9 @@ public:
             return;
         }
 
-        if (s_edit) {
+        if (s_tutorial_page >= 0) {
+            draw_tutorial(r);
+        } else if (s_edit) {
             draw_editor(r);
         } else if (s_settings) {
             draw_settings(r);
@@ -2018,6 +2084,10 @@ public:
                          s32 initialY) override {
         (void)prevX; (void)prevY; (void)initialX; (void)initialY;
         if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings) return true;
+        if (s_tutorial_page >= 0) { /* tap: next page */
+            if (++s_tutorial_page >= kTutorialPages) finish_tutorial();
+            return true;
+        }
         /* Touch coordinates are screen pixels, like the word boxes. */
         if (s_pop_w > 0 && currX >= s_pop_x && currX < s_pop_x + s_pop_w && currY >= s_pop_y &&
             currY < s_pop_y + s_pop_h) {
@@ -2099,6 +2169,34 @@ private:
         r->drawString(" pick    change    back", false, kPad, std::min<s32>(H - 10, y + 16), kSmallFont, a(kDim));
     }
 
+    /* First-start tutorial page, centred on the screen. */
+    void draw_tutorial(tsl::gfx::Renderer *r) {
+        const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+        if (!move_layer(r, (1280 - W) / 2, (720 - H) / 2)) return;
+        const int page = std::clamp(s_tutorial_page, 0, kTutorialPages - 1);
+        std::vector<std::string> lines = wrap_measured(r, tutorial_body(page), kBodyFont, W - 2 * kPad);
+        const s32 line_h = 24;
+        const s32 max_lines = (H - kPad - 36 - 30) / line_h;
+        const s32 shown = std::min<s32>((s32)lines.size(), max_lines);
+        const s32 ph = kPad + 36 + shown * line_h + 30;
+        r->drawRect(0, 0, W, ph, a(kBg));
+        r->drawRect(0, 0, W, 3, a(kAccent));
+        s32 cy = kPad + 24;
+        r->drawString(tutorial_title(page), false, kPad, cy, kHeadFont, a(kText));
+        cy += 12;
+        for (s32 i = 0; i < shown; ++i) {
+            cy += line_h;
+            r->drawString(lines[i].c_str(), false, kPad, cy, kBodyFont, a(kGloss));
+        }
+        const s32 fy = ph - 10;
+        const char *hint = page + 1 < kTutorialPages ? " back     next     skip"
+                                                     : " back     done";
+        r->drawString(hint, false, kPad, fy, kSmallFont, a(kDim));
+        char pos[16];
+        snprintf(pos, sizeof(pos), "%d/%d", page + 1, kTutorialPages);
+        r->drawString(pos, false, W - kPad - text_w(r, pos, kSmallFont), fy, kSmallFont, a(kDim));
+    }
+
     /* Status pill (and the explanation box when a scan found nothing), top centre. */
     void draw_status(tsl::gfx::Renderer *r) {
         const s32 W = tsl::cfg::FramebufferWidth;
@@ -2122,7 +2220,7 @@ private:
             y += shown * 20 + 2 * kPad;
         }
         char hint[160];
-        snprintf(hint, sizeof(hint), " rescan    word    settings    game (%s scans)    exit",
+        snprintf(hint, sizeof(hint), " rescan    word    settings    back to game    %s scan    exit",
                  s_scan_combo_name);
         s32 hw = std::min<s32>(W, text_w(r, hint, kSmallFont) + 2 * kPad);
         r->drawRect((W - hw) / 2, y, hw, 24, a(kBg));
@@ -2510,6 +2608,15 @@ public:
             return true;
         }
 
+        if (s_tutorial_page >= 0) {
+            if (keysDown & HidNpadButton_B) { finish_tutorial(); return true; } /* skip */
+            if (keysDown & (HidNpadButton_A | HidNpadButton_AnyRight)) {
+                if (++s_tutorial_page >= kTutorialPages) finish_tutorial();
+            } else if ((keysDown & HidNpadButton_AnyLeft) && s_tutorial_page > 0) {
+                s_tutorial_page--;
+            }
+            return true;
+        }
         if (s_edit) {
             if (keysDown & HidNpadButton_B) { s_edit = false; return true; }
             if (keysDown & HidNpadButton_A) {
@@ -2618,6 +2725,7 @@ public:
 
         fsdevMountSdmc();
         load_scan_combo();
+        load_tutorial_state();
         /* Long-lived buffers before the framebuffers, so they never split the heap later.
          * Glyph cache storage, fixed for the overlay's life: 1024 slots + 160 KB of bitmaps
          * (three font sizes x a few hundred characters on screen at once). */
