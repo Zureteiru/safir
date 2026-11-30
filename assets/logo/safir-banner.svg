@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Safir: Turkish for sapphire, Arabic for ambassador or envoy">
+<title>Safir</title>
+<defs>
+  <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+    <path d="M40 0H0V40" fill="none" stroke="#1A1C22" stroke-width="1"/>
+  </pattern>
+  <style>
+    .mono{font-family:Consolas,'Cascadia Mono','DejaVu Sans Mono',monospace;letter-spacing:.14em}
+    .sans{font-family:'Segoe UI',Inter,Helvetica,Arial,sans-serif}
+  </style>
+</defs>
+
+<!-- field -->
+<rect width="1280" height="640" fill="#0C0D10"/>
+<rect x="480" width="800" height="640" fill="url(#grid)"/>
+
+<!-- left block: blue field with the split diamond cut out -->
+<rect width="480" height="640" fill="#1D4BFF"/>
+<g fill="#0C0D10">
+  <path d="M231 180V460L91 320Z"/>
+  <path d="M249 180V460L389 320Z"/>
+</g>
+<g class="mono" font-size="13" fill="#0C0D10">
+  <text x="40" y="56">SFR—001</text>
+  <text x="440" y="56" text-anchor="end">TR · AR · JP</text>
+  <text x="40" y="600">GEM / ENVOY</text>
+  <text x="440" y="600" text-anchor="end">サファイア</text>
+</g>
+<!-- registration ticks -->
+<g stroke="#0C0D10" stroke-width="2">
+  <path d="M40 80H64M40 80V104"/><path d="M440 80H416M440 80V104"/>
+  <path d="M40 560H64M40 560V536"/><path d="M440 560H416M440 560V536"/>
+</g>
+
+<!-- right: header strip -->
+<g class="mono" font-size="13" fill="#8A8F9C">
+  <text x="540" y="56">ENTRY 001 // LEXICON</text>
+  <text x="1220" y="56" text-anchor="end">JP→EN · NX-OVL · v0.2</text>
+</g>
+<path d="M540 72H1220" stroke="#2A2D36" stroke-width="2"/>
+
+<!-- wordmark -->
+<g transform="translate(540 112) scale(1.2)" fill="none" stroke="#E8E6DF" stroke-width="18" stroke-linejoin="miter" stroke-linecap="square">
+  <path d="M63 9H27L9 27V32L27 50H45L63 68V73L45 91H9"/>
+  <path d="M97 91V27L115 9H133L151 27V91M97 59H151"/>
+  <path d="M239 9H203L185 27V91M185 52H226"/>
+  <path d="M273 9V91"/>
+  <path d="M307 91V9H343L361 27V32L343 50H307"/>
+</g>
+<g transform="translate(540 112) scale(1.2)">
+  <clipPath id="base"><rect width="370" height="100"/></clipPath>
+  <path d="M334 54L361.4 102" stroke="#E8E6DF" stroke-width="18" clip-path="url(#base)"/>
+</g>
+
+<!-- dictionary entry -->
+<g class="sans" fill="#E8E6DF">
+  <text x="540" y="300" font-size="30"><tspan font-weight="700">sa·fir</tspan><tspan fill="#8A8F9C" font-size="24" dx="18">/saˈfir/</tspan><tspan fill="#6B8BFF" font-size="22" font-style="italic" dx="18">noun</tspan></text>
+
+  <text x="540" y="366" font-size="24"><tspan class="mono" fill="#6B8BFF" font-weight="700">1</tspan><tspan fill="#8A8F9C" font-style="italic" dx="20">Turkish</tspan><tspan dx="14">sapphire: a hard, clear blue gemstone.</tspan></text>
+  <text x="576" y="398" font-size="17" fill="#8A8F9C">via French <tspan font-style="italic">saphir</tspan>, ultimately from Hebrew <tspan font-style="italic">sappir</tspan></text>
+
+  <text x="540" y="460" font-size="24"><tspan class="mono" fill="#6B8BFF" font-weight="700">2</tspan><tspan fill="#8A8F9C" font-style="italic" dx="20">Arabic</tspan><tspan dx="14">ambassador, envoy: one who carries</tspan></text>
+  <text x="576" y="492" font-size="24">a message between two sides.</text>
+  <text x="576" y="524" font-size="17" fill="#8A8F9C">from the root <tspan font-style="italic">s-f-r</tspan>, “to travel; to uncover”</text>
+  <text x="1220" y="214" font-size="84" text-anchor="end" fill="#1D4BFF">سفير</text>
+</g>
+
+<!-- footer strip -->
+<path d="M540 568H1220" stroke="#2A2D36" stroke-width="2"/>
+<g class="mono" font-size="13" fill="#8A8F9C">
+  <text x="540" y="600">JAPANESE POP-UP DICTIONARY FOR VISUAL NOVELS · NINTENDO SWITCH</text>
+</g>
+<g fill="#E8E6DF">
+  <rect x="1150" y="586" width="3" height="18"/><rect x="1156" y="586" width="1" height="18"/><rect x="1160" y="586" width="5" height="18"/>
+  <rect x="1168" y="586" width="1" height="18"/><rect x="1172" y="586" width="2" height="18"/><rect x="1177" y="586" width="4" height="18"/>
+  <rect x="1184" y="586" width="1" height="18"/><rect x="1188" y="586" width="3" height="18"/><rect x="1194" y="586" width="1" height="18"/>
+  <rect x="1198" y="586" width="5" height="18"/><rect x="1206" y="586" width="2" height="18"/><rect x="1211" y="586" width="1" height="18"/>
+  <rect x="1215" y="586" width="5" height="18"/>
+</g>
+</svg>

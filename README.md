@@ -1,4 +1,6 @@
-# Safir
+<h1>
+  <img src="assets/logo/safir-banner.png" alt="Safir. safir /saˈfir/, noun. 1. Turkish: sapphire, a hard, clear blue gemstone. 2. Arabic (سفير, safīr): ambassador, envoy, one who carries a message between two sides." width="100%">
+</h1>
 
 **A Japanese pop-up dictionary for visual novels on the Nintendo Switch.** Safir is a Tesla overlay: press **ZL+ZR** in a game, and it reads the Japanese text on screen and lets you look up every word in JMdict. Everything runs on the console itself, with no PC, phone or internet connection.
 

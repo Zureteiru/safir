@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 506 100" width="506" height="100" role="img" aria-label="Safir">
+<title>Safir</title>
+<g fill="#1D4BFF"><path d="M44 0V100L0 50Z"/><path d="M56 0V100L100 50Z"/></g>
+<g transform="translate(136 0)" fill="none" stroke="#0C0D10" stroke-width="18" stroke-linejoin="miter" stroke-linecap="square"><path d="M63 9H27L9 27V32L27 50H45L63 68V73L45 91H9"/><path d="M97 91V27L115 9H133L151 27V91M97 59H151"/><path d="M239 9H203L185 27V91M185 52H226"/><path d="M273 9V91"/><path d="M307 91V9H343L361 27V32L343 50H307"/><path d="M334 54L361.4 102" stroke-linecap="butt"/></g>
+</svg>
