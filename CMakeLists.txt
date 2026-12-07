@@ -8,7 +8,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(SAFIR_TARGET "HOST" CACHE STRING "Target platform: HOST or SWITCH")
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/libs/vocr ${CMAKE_CURRENT_SOURCE_DIR}/libs/picojpeg ${CMAKE_CURRENT_SOURCE_DIR}/core/ocr)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/libs/vocr ${CMAKE_CURRENT_SOURCE_DIR}/libs/picojpeg ${CMAKE_CURRENT_SOURCE_DIR}/core/ocr ${CMAKE_CURRENT_SOURCE_DIR}/libs/mquickjs)
+# MicroQuickJS (MIT, libs/mquickjs) runs the 0xDC00 text-hook scripts. It needs GCC/Clang.
+set(MQJS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/libs/mquickjs/mquickjs.c ${CMAKE_CURRENT_SOURCE_DIR}/libs/mquickjs/cutils.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/mquickjs/dtoa.c ${CMAKE_CURRENT_SOURCE_DIR}/libs/mquickjs/libm.c)
+set(HOOKJS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/core/hookjs/safir_js.c)
 
 if (SAFIR_TARGET STREQUAL "HOST")
     message(STATUS "Configuring safir HOST target (Parity verification & tests)")
@@ -41,6 +45,15 @@ if (SAFIR_TARGET STREQUAL "HOST")
     endif()
     list(APPEND CORE_SOURCES ${VOCR_SOURCES})
     list(APPEND CORE_SOURCES ${PICOJPEG_SOURCES})
+    if(MSVC)
+        # MicroQuickJS does not build with MSVC: the hook-script tests run in the GCC Docker image.
+        list(REMOVE_ITEM CORE_SOURCES ${HOOKJS_SOURCES})
+    else()
+        # Value tagging shifts negative ints on purpose (JS_NewShortInt): no UBSan shift check.
+        set_source_files_properties(${MQJS_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-D_GNU_SOURCE;-fno-sanitize=shift")
+        set_source_files_properties(${HOOKJS_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-D_GNU_SOURCE")
+        list(APPEND CORE_SOURCES ${MQJS_SOURCES})
+    endif()
     add_library(safir_core STATIC ${CORE_SOURCES})
     target_include_directories(safir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -89,6 +102,8 @@ if (SAFIR_TARGET STREQUAL "HOST")
         tests/test_ocr_real.cpp
         tests/test_prescan.cpp
         tests/test_anki.cpp
+        tests/test_hook.cpp
+        tests/test_fix.cpp
         tests/bench_hotpaths.cpp
         switch/mock_libnx.c
         switch/games_ini.c
@@ -112,6 +127,12 @@ if (SAFIR_TARGET STREQUAL "HOST")
         configure_file(${CMAKE_CURRENT_SOURCE_DIR}/.cache/models/VOCR6.2_N_w8g2.vocr ${CMAKE_BINARY_DIR}/real_model_n.vocr COPYONLY)
     endif()
     add_test(NAME safir_ledger_tests COMMAND safir_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    if (NOT MSVC)
+        add_executable(safir_hook_js_tests tests/test_hook_js.cpp)
+        target_compile_definitions(safir_hook_js_tests PRIVATE SAFIR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(safir_hook_js_tests PRIVATE safir_core)
+        add_test(NAME safir_hook_js_tests COMMAND safir_hook_js_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
 
 
     add_executable(render_preview_ppm tools/render_preview_ppm.cpp)
@@ -161,6 +182,8 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     set(PICOJPEG_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/libs/picojpeg/picojpeg.c)
     set_source_files_properties(${PICOJPEG_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-unused-function")
     list(APPEND CORE_SOURCES ${PICOJPEG_SOURCES})
+    set_source_files_properties(${MQJS_SOURCES} ${HOOKJS_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-D_GNU_SOURCE;-Os")
+    list(APPEND CORE_SOURCES ${MQJS_SOURCES})
     add_library(safir_core STATIC ${CORE_SOURCES})
     target_include_directories(safir_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -174,6 +197,8 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     add_library(safir_switch STATIC
         switch/games_ini.c
         switch/anki_net.c
+        switch/fix_net.c
+        switch/text_hook.c
         switch/mock_libnx.c
     )
     target_include_directories(safir_switch PUBLIC

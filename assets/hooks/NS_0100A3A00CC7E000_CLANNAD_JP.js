@@ -1,0 +1,1 @@
+trans.replace(function(str){var s=str.replace("Tomoya","朋也").replace("Okazaki","岡崎");var splited=s.split('\n');if(splited.length%2===0){var N=splited.length/2;return splited.slice(0,N).join('\r\n');}return s;});require('./NS_0100A3A00CC7E000_CLANNAD.js');

@@ -1,0 +1,12 @@
+{
+  "name": "safir-hook-scripts",
+  "private": true,
+  "description": "Converts 0xDC00/scripts Switch text-hook scripts to ES5 for MicroQuickJS (assets/hooks).",
+  "scripts": {
+    "build": "node build_hook_scripts.js"
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.17",
+    "@babel/preset-env": "7.29.17"
+  }
+}

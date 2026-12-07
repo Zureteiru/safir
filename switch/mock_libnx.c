@@ -190,7 +190,47 @@ static Result capture_jpeg(uint8_t *out_gray, SafirRect rect, ViLayerStack stack
 /* Instant scans: a JPEG screenshot into buf, no decode and no stale-retake bookkeeping (the
  * foreground scan's "same as last" check must not see the background polls). Screenshot
  * layer stack first, then Default. */
+/* caps:sc: one session for the overlay's life. A session opened per capture failed every
+ * capture with 2206-0820 (console 2026-12-07), so it is held as before. safir_caps_hold() runs in
+ * initServices and again before a capture if that failed (2021-0003 = sys-botbase had the only
+ * free session at that moment). libtesla closes its sm session after initServices(), so a later
+ * open takes sm itself (else 2001-0114, invalid handle). */
+static bool s_caps_held = false;
+/* In initServices, inside libtesla's sm session: a plain open, exactly as v0.31 did. */
+Result safir_caps_hold(void) {
+    if (s_caps_held) return 0;
+    Result rc = capsscInitialize();
+    s_caps_held = R_SUCCEEDED(rc);
+    return rc;
+}
+/* Later (the open at start failed): sm is closed by then, so take it for the open. */
+static Result caps_hold_late(void) {
+    if (s_caps_held) return 0;
+    Result rc = smInitialize();
+    if (R_FAILED(rc)) return rc;
+    rc = capsscInitialize();
+    smExit();
+    s_caps_held = R_SUCCEEDED(rc);
+    return rc;
+}
+void safir_caps_release(void) {
+    if (s_caps_held) capsscExit();
+    s_caps_held = false;
+}
+static Result caps_open(void) { return caps_hold_late(); }
+static void caps_close(void) {}
+
+static Result capture_jpeg_only_body(void *buf, size_t cap, size_t *out_size);
 Result safir_capture_jpeg_only(void *buf, size_t cap, size_t *out_size) {
+    if (out_size) *out_size = 0;
+    Result rc = caps_open();
+    if (R_FAILED(rc)) return rc;
+    rc = capture_jpeg_only_body(buf, cap, out_size);
+    caps_close();
+    return rc;
+}
+
+static Result capture_jpeg_only_body(void *buf, size_t cap, size_t *out_size) {
     if (out_size) *out_size = 0;
     if (!buf || cap == 0) return MAKERESULT(0x1FF, 10);
     if (hosversionBefore(10, 0, 0)) return MAKERESULT(0x1FF, 12);
@@ -260,7 +300,20 @@ const char *safir_capture_last_diag(void) {
  * every result code is recorded for the UI. In the diag, 2511-xxxx codes are safir's
  * own: 0010 no JPEG buffer (heap OOM), 0011 JPEG decode error, 0012 firmware < 10.0.0.
  */
+static Result capture_crop_body(uint8_t *out_gray, SafirRect rect, u64 timeout_ns);
 Result safir_capture_crop_grayscale(uint8_t *out_gray, SafirRect rect, u64 timeout_ns) {
+    Result rc = caps_open();
+    if (R_FAILED(rc)) {
+        snprintf(s_capture_diag, sizeof(s_capture_diag), "caps:sc=%04u-%04u%s", 2000u + R_MODULE(rc), R_DESCRIPTION(rc),
+                 rc == MAKERESULT(21, 3) ? " (busy: another program holds the screenshot service, e.g. sys-botbase)" : "");
+        return rc;
+    }
+    rc = capture_crop_body(out_gray, rect, timeout_ns);
+    caps_close();
+    return rc;
+}
+
+static Result capture_crop_body(uint8_t *out_gray, SafirRect rect, u64 timeout_ns) {
     if (!out_gray || rect.w == 0 || rect.h == 0) return MAKERESULT(0x1FF, 1);
     if ((u32)rect.x + rect.w > 1280 || (u32)rect.y + rect.h > 720) return MAKERESULT(0x1FF, 2);
 

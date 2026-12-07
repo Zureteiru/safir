@@ -4,3 +4,6 @@ build/
 dist/
 sd_package/
 .git/
+tools/js/node_modules/
+build_rel/
+sd_package.zip

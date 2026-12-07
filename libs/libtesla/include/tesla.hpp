@@ -3474,6 +3474,18 @@ namespace tsl {
             HidAnalogStickState joyStickPosLeft = { 0 }, joyStickPosRight = { 0 };
         };
 
+        /* Safir patch: loop()'s shared data, so another thread can close the overlay. */
+        inline SharedThreadData *g_shData = nullptr;
+
+        /* Safir patch: close the overlay from any thread, also while it is hidden. While hidden
+         * the main thread waits on comboEvent, so fire it: the loop shows the overlay for one
+         * frame, sees shouldClose() and exits; nx-ovlloader then loads envSetNextLoad's file. */
+        inline void requestCloseFromThread() {
+            if (!g_shData) return;
+            Overlay::get()->close();
+            eventFire(&g_shData->comboEvent);
+        }
+
 
         /**
          * @brief Extract values from Tesla settings file
@@ -3661,6 +3673,7 @@ namespace tsl {
         impl::SharedThreadData shData;
 
         shData.running = true;
+        impl::g_shData = &shData; /* Safir patch: see impl::requestCloseFromThread() */
 
         Thread backgroundThread;
         threadCreate(&backgroundThread, impl::backgroundEventPoller, &shData, nullptr, 0x1000, 0x2c, -2);

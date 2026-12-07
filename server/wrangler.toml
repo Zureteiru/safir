@@ -1,0 +1,9 @@
+name = "safir-fixes"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Fixes ("fix:<title id>", signed text), reports ("report:<title id>:<time>-<id>", 90 days) and
+# the daily report counter ("count:<date>").
+[[kv_namespaces]]
+binding = "FIXES"
+id = "6f22f48051ff425f87a4cc3adfbaa2dd"

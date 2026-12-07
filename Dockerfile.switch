@@ -87,10 +87,10 @@ RUN set -e; test -f /workspace/release/dict.bin && \
     else echo "ERROR: VOCR6.2_N_w8g2.vocr not found in .cache/models/ (bee-san/vita-vn-ocr v0.5.0)" >&2; exit 1; fi && \
     if [ -f .cache/models/textspot8_t64n8c16_w8.vtsp ]; then cp -f .cache/models/textspot8_t64n8c16_w8.vtsp /workspace/release/; \
     else echo "ERROR: textspot8_t64n8c16_w8.vtsp not found in .cache/models/ (run tools/fetch_assets.py)" >&2; exit 1; fi && \
-    echo "=== release artifacts ===" && ls -l /workspace/release
+    test -f assets/hooks/index.txt && mkdir -p /workspace/release/hooks && cp -f assets/hooks/* /workspace/release/hooks/ &&     echo "=== release artifacts ===" && ls -l /workspace/release && echo "hooks: $(ls /workspace/release/hooks | wc -l) files"
 
 # Default entrypoint: export artifacts to /dist (never touches anything else in /dist)
 VOLUME ["/dist"]
 # Only files whose contents changed are copied, so an unchanged dict.bin / model keeps its
-# timestamp in dist/. Prints "updated: <name>" for each file copied.
-ENTRYPOINT ["/bin/bash", "-c", "for f in /workspace/release/*; do n=$(basename \"$f\"); if ! cmp -s \"$f\" \"/dist/$n\"; then cp -f \"$f\" \"/dist/$n\" && echo \"updated: $n\"; fi; done"]
+# timestamp in dist/. Prints "updated: <name>" for each file copied (hooks/ included).
+ENTRYPOINT ["/bin/bash", "-c", "cd /workspace/release && find . -type f | while IFS= read -r f; do n=${f#./}; mkdir -p \"/dist/$(dirname \"$n\")\"; if ! cmp -s \"$f\" \"/dist/$n\"; then cp -f \"$f\" \"/dist/$n\" && echo \"updated: $n\"; fi; done"]

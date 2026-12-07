@@ -1,0 +1,1 @@
+require('./NS_01001DC01486A000_Tsukihime.js');trans.replace(function(s){var result='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c>=0xE000&&c<=0xe2FF){result+=String.fromCharCode((c-0xE000)%0x80);}else{result+=s[i];}}return result;},true);

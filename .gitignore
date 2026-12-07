@@ -14,3 +14,7 @@ sd_package/
 local_secrets/
 .cache/
 dist/
+tools/js/node_modules/
+build_rel/
+sd_package.zip
+server/.wrangler/

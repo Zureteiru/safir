@@ -1,0 +1,6 @@
+# Safir hook relocations: hooks that moved in a game update. Not from 0xDC00/scripts (the
+# script build keeps this file). Line: <title id> <game version> <script version> <old emu> <new emu>
+# The game version runs the script version's handlers, each at its new address.
+#
+# Kanon 2.0.0 is not here: its calls also carry Chinese, so it needs a changed handler, which
+# ships as a fix (fixes/0100FB7019ADE000/, the fix server).

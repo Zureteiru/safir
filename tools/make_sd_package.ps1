@@ -1,6 +1,7 @@
 # make_sd_package.ps1 - lays out everything safir needs on the SD card, ready to copy in one go:
 #   sd_package\switch\.overlays\safir.ovl
 #   sd_package\switch\safir\dict.bin, VOCR6.2_S_w8.vocr, VOCR6.2_N_w8g2.vocr, textspot8_t64n8c16_w8.vtsp
+#   sd_package\switch\safir\hooks\       (text-hook scripts, 0xDC00/scripts, MIT)
 #   sd_package\config\safir\config.ini   (every option)
 # Copy the config and switch folders in sd_package onto the SD card root, replacing existing
 # files. Only files whose contents changed are rewritten, so timestamps show what is new.
@@ -30,6 +31,12 @@ Sync-File dist\dict.bin "$pkg\switch\safir\dict.bin"
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"
+if (-not (Test-Path dist\hooks\index.txt)) { Write-Host "MISSING: dist\hooks (run build_switch.ps1 first)" -ForegroundColor Red; exit 1 }
+New-Item -ItemType Directory -Force "$pkg\switch\safir\hooks" | Out-Null
+$before = $script:changed.Count
+Get-ChildItem -File -LiteralPath dist\hooks | ForEach-Object { Sync-File $_.FullName (Join-Path "$pkg\switch\safir\hooks" $_.Name) }
+$nh = $script:changed.Count - $before
+if ($nh -gt 0) { $script:changed = @($script:changed | Select-Object -First $before) + "hooks ($nh files)" }
 
 $config = @"
 [safir]
@@ -51,6 +58,9 @@ touch_scan=1
 share_popup_memory=0
 ; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).
 save_scans=0
+; 1: text hooks. For games with a script in sdmc:/switch/safir/hooks/ Safir reads the text
+; from the game itself, so opening it shows the words at once. Uses ~230 KB. Off with cheats.
+text_hook=1
 
 "@
 $cfgPath = Join-Path (Get-Location) "$pkg\config\safir\config.ini"
