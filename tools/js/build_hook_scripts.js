@@ -4,6 +4,10 @@
 //
 //   cd tools/js && npm ci
 //   node build_hook_scripts.js <scripts checkout> [out dir, default ../../assets/hooks] [commit]
+//          [--luna <LunaTranslator checkout> <its commit>]
+//
+// --luna adds scripts for the titles 0xDC00 has none for, from LunaHook's Switch table
+// (lunahook_import.js; src/NativeImpl/LunaHook/LunaHook/emulators/yuzu_1.cpp in the checkout).
 //
 // Get the scripts with: git clone https://github.com/0xDC00/scripts && git -C scripts checkout <commit>
 // The commit Safir ships is in assets/hooks/index.txt.
@@ -12,9 +16,6 @@ const fs = require('fs');
 const path = require('path');
 const babel = require('@babel/core');
 
-const [srcDir, outArg, commit = 'unknown'] = process.argv.slice(2);
-if (!srcDir) { console.error('usage: build_hook_scripts.js SCRIPTS_DIR [OUT_DIR] [COMMIT]'); process.exit(2); }
-const outDir = outArg || path.join(__dirname, '..', '..', 'assets', 'hooks');
 
 // Libraries the Switch scripts require (libYuzu is replaced by the prelude).
 const LIBS = ['libPCMAGES.js', 'libPCAtlus.js', 'libHelperEncoding.js'];
@@ -41,6 +42,14 @@ function safirPasses({ types: t }) {
       });
       if (tableLike && indexedWrite) p.get('init').replaceWith(t.objectExpression([]));
     },
+    // 'a' + 'b' + ... (charset tables written line by line) becomes one literal at build time:
+    // each piece and each partial sum would otherwise be a string in the script arena.
+    BinaryExpression: { exit(p) {
+      const n = p.node;
+      if (n.operator === '+' && t.isStringLiteral(n.left) && t.isStringLiteral(n.right)) {
+        p.replaceWith(t.stringLiteral(n.left.value + n.right.value));
+      }
+    } },
     ForOfStatement(p) {
       const r = p.node.right;
       if (t.isCallExpression(r) && t.isIdentifier(r.callee, { name: '__iter' })) return;
@@ -56,9 +65,50 @@ function safirPasses({ types: t }) {
   } };
 }
 
+// Character tables. MAGES scripts (with libPCMAGES) and libPCAtlus copy a charset string of
+// about 7,000 characters into a table, one key per character: more than the 160 KB script
+// arena holds. The loop becomes `table['__cs'] = charset` and the decoder finds the character
+// in the string from the code (the loop's mapping turned around). Same text for every code:
+// tools/js/check_char_tables.js compares both tables over 0..0xFFFF.
+const CHAR_TABLE_PATCHES = [
+  { // NS_*_MAGES_*.js: charCode = swap16(0x8000 + i), written after the compound chars.
+    file: /MAGES/,
+    from: /for \(let i = 0; i < charset\.length; i\+\+\) \{[^{}]*?table\[charCode\] = charset\[i\];\s*\}/,
+    to: "table['__cs'] = charset; // Safir: looked up in mages_decode (libPCMAGES)",
+  },
+  { // libPCMAGES.js: the charset is written last, so it wins over the compound chars.
+    file: /^libPCMAGES\.js$/,
+    from: /const c = table\[charCode\];[^\n]*\n(\s*)if \(c\) return c;/,
+    to: "const cs = table['__cs'];\n$1if (cs && charCode <= 0xFFFF) {\n$1    const k = (((charCode & 0xFF) << 8) | (charCode >> 8)) - 0x8000;\n" +
+        "$1    if (k >= 0 && k < cs.length && cs[k]) return cs[k];\n$1}\n$1const c = table[charCode];\n$1if (c) return c;",
+  },
+  { // libPCAtlus.js: multi-byte glyphs, code = secondByte << 8 | (0x80 | tableIndex).
+    file: /^libPCAtlus\.js$/,
+    from: /for \(let charIndex = 0x20; charIndex < charset\.length; charIndex\+\+\) \{[^{}]*?table\[charCode\] = charset\[charIndex\];\s*\}/,
+    to: "table['__cs'] = charset; // Safir: looked up in atlus_decode",
+  },
+  { // libPCAtlus.js: own keys first (scripts set table[0xa] after createTable).
+    file: /^libPCAtlus\.js$/,
+    from: /const c = table\[charCode\];\n(\s*)return c !== undefined \? c :/,
+    to: "const c = table[charCode];\n$1if (c !== undefined) return c;\n$1const cs = table['__cs'];\n" +
+        "$1if (cs && charCode <= 0xFFFF && (charCode & 0x80) && (charCode >> 8) >= 0x80) {\n" +
+        "$1    const ci = (charCode & 0x7F) * 0x80 + (charCode >> 8) - 0x60;\n$1    if (ci >= 0x20 && ci < cs.length) return cs[ci];\n$1}\n$1return",
+  },
+];
+
+function patchCharTables(src, name) {
+  for (const p of CHAR_TABLE_PATCHES) {
+    if (!p.file.test(name) || !p.from.test(src)) continue;
+    src = src.replace(p.from, p.to);
+  }
+  return src;
+}
+
 function toEs5(src, name) {
+  src = patchCharTables(src.replace(/\r\n/g, '\n'), name);
   const r = babel.transformSync(src, {
     filename: name, babelrc: false, configFile: false, sourceType: 'script', compact: true, comments: false,
+    generatorOpts: { jsescOption: { minimal: true } }, // literals stay UTF-8, not \u escapes
     plugins: [safirPasses],
     presets: [[require.resolve('@babel/preset-env'), {
       targets: { ie: '11' }, loose: true, modules: false,
@@ -69,6 +119,13 @@ function toEs5(src, name) {
   return r.code;
 }
 
+// Scripts that do not fit the 160 KB script arena (SAFIR_JS_ARENA_BYTES) even after the passes
+// above, with the arena they load in (KB, measured with tests/test_hook_js SAFIR_JS_ARENA_KB).
+// The console says so instead of a parse error; the host test loads them at this size.
+const BIG_ARENA = {
+  'NS_0100A9501759E000_MAGES_Famicom_Tantei_Club_Emio.js': 384, // 128 KB charset string in the source
+};
+
 function safeName(f) { return f.replace(/[^A-Za-z0-9._-]/g, '_'); } // same rule as require() in prelude.js
 
 // One script per title: a Japanese variant first, never an English/Chinese one.
@@ -78,33 +135,62 @@ function rank(file) {
   return 1;
 }
 
-fs.mkdirSync(outDir, { recursive: true });
-for (const f of fs.readdirSync(outDir)) if (f.endsWith('.js') || f === 'index.txt') fs.unlinkSync(path.join(outDir, f));
-
-const files = fs.readdirSync(srcDir).filter((f) => /^NS_[0-9A-Fa-f]{16}_.*\.js$/.test(f)).sort();
-const byTitle = new Map();
-let failed = 0;
-for (const f of files.concat(LIBS)) {
-  let code;
-  try {
-    code = toEs5(fs.readFileSync(path.join(srcDir, f), 'utf8'), f);
-  } catch (e) {
-    console.error('skip ' + f + ': ' + String(e.message).split('\n')[0]);
-    failed++;
-    continue;
+function main() {
+  const argv = process.argv.slice(2);
+  const li = argv.indexOf('--luna');
+  const luna = li >= 0 ? argv.splice(li, 3).slice(1) : null;
+  const [srcDir, outArg, commit = 'unknown'] = argv;
+  if (!srcDir || (luna && luna.length !== 2)) {
+    console.error('usage: build_hook_scripts.js SCRIPTS_DIR [OUT_DIR] [COMMIT] [--luna LUNA_DIR LUNA_COMMIT]');
+    process.exit(2);
   }
-  // ASCII-only names: the SD card, FTP servers and fopen on the console all take them.
-  fs.writeFileSync(path.join(outDir, safeName(f)), code);
-  const m = /^NS_([0-9A-Fa-f]{16})_/.exec(f);
-  if (!m) continue;
-  const tid = m[1].toUpperCase();
-  if (!byTitle.has(tid) || rank(f) < rank(byTitle.get(tid))) byTitle.set(tid, safeName(f));
+  const outDir = outArg || path.join(__dirname, '..', '..', 'assets', 'hooks');
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const f of fs.readdirSync(outDir)) if (f.endsWith('.js') || f === 'index.txt') fs.unlinkSync(path.join(outDir, f));
+
+  const files = fs.readdirSync(srcDir).filter((f) => /^NS_[0-9A-Fa-f]{16}_.*\.js$/.test(f)).sort();
+  const byTitle = new Map();
+  let failed = 0;
+  for (const f of files.concat(LIBS)) {
+    let code;
+    try {
+      code = toEs5(fs.readFileSync(path.join(srcDir, f), 'utf8'), f);
+    } catch (e) {
+      console.error('skip ' + f + ': ' + String(e.message).split('\n')[0]);
+      failed++;
+      continue;
+    }
+    // ASCII-only names: the SD card, FTP servers and fopen on the console all take them.
+    fs.writeFileSync(path.join(outDir, safeName(f)), code);
+    const m = /^NS_([0-9A-Fa-f]{16})_/.exec(f);
+    if (!m) continue;
+    const tid = m[1].toUpperCase();
+    if (!byTitle.has(tid) || rank(f) < rank(byTitle.get(tid))) byTitle.set(tid, safeName(f));
+  }
+  let lunaNote = '';
+  if (luna) {
+    const { generate } = require('./lunahook_import.js');
+    const cpp = fs.readFileSync(path.join(luna[0], 'src/NativeImpl/LunaHook/LunaHook/emulators/yuzu_1.cpp'), 'utf8');
+    const r = generate(cpp.replace(/\r\n/g, '\n'), luna[1], (tid) => byTitle.has(tid));
+    for (const sc of r.scripts) {
+      fs.writeFileSync(path.join(outDir, sc.file), toEs5(sc.code, sc.file));
+      byTitle.set(sc.tid, sc.file);
+    }
+    const st = r.stats;
+    console.log('lunahook: ' + st.entries + ' entries, ' + st.taken + ' usable (' + st.badFilter + ' filters and ' + st.custom +
+                ' custom readers left out), ' + r.scripts.length + ' new titles');
+    lunaNote = '# + LunaHook (NS_*_LH_*.js): https://github.com/HIllya51/LunaTranslator @ ' + luna[1] + ' (GPL-3.0).';
+  }
+  fs.copyFileSync(path.join(__dirname, 'prelude.js'), path.join(outDir, '_prelude.js'));
+  const lines = [
+    '# Safir text hooks: title ID -> script. Built by tools/js/build_hook_scripts.js from',
+    '# https://github.com/0xDC00/scripts @ ' + commit + ' (MIT License, see LICENSE-0xDC00.txt).',
+  ];
+  if (lunaNote) lines.push(lunaNote);
+  for (const [tid, f] of [...byTitle.entries()].sort()) lines.push(tid + ' ' + f + (BIG_ARENA[f] ? ' arena=' + BIG_ARENA[f] : ''));
+  fs.writeFileSync(path.join(outDir, 'index.txt'), lines.join('\n') + '\n');
+  console.log('scripts: ' + files.length + ', titles: ' + byTitle.size + ', failed: ' + failed + ' -> ' + outDir);
 }
-fs.copyFileSync(path.join(__dirname, 'prelude.js'), path.join(outDir, '_prelude.js'));
-const lines = [
-  '# Safir text hooks: title ID -> script. Built by tools/js/build_hook_scripts.js from',
-  '# https://github.com/0xDC00/scripts @ ' + commit + ' (MIT License, see LICENSE-0xDC00.txt).',
-];
-for (const [tid, f] of [...byTitle.entries()].sort()) lines.push(tid + ' ' + f);
-fs.writeFileSync(path.join(outDir, 'index.txt'), lines.join('\n') + '\n');
-console.log('scripts: ' + files.length + ', titles: ' + byTitle.size + ', failed: ' + failed + ' -> ' + outDir);
+
+module.exports = { patchCharTables };
+if (require.main === module) main();

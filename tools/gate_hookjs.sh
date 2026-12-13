@@ -5,7 +5,8 @@
 set -euo pipefail
 SRC="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BUILD=/tmp/safir_gcc
+# Avoid intermittent GCC ASan startup failures with PIE on Docker Desktop.
 cmake -S "$SRC" -B "$BUILD" -DSAFIR_TARGET=HOST -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
-    -DCMAKE_C_FLAGS=-Wno-error=format-truncation > /dev/null
-cmake --build "$BUILD" --target safir_hook_js_tests -j"$(nproc)" 2>&1 | grep -iE "error|warning" || true
-"$BUILD/safir_hook_js_tests"
+    -DCMAKE_EXE_LINKER_FLAGS=-no-pie -DCMAKE_C_FLAGS=-Wno-error=format-truncation > /dev/null
+cmake --build "$BUILD" --target safir_hook_js_tests -j"$(nproc)" 2>&1 | awk 'tolower($0) ~ /error|warning/'
+timeout -k 5s 120s "$BUILD/safir_hook_js_tests"

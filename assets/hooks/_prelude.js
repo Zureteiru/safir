@@ -263,6 +263,20 @@ var libYuzu = {
   isVirtual: true
 };
 libYuzu.setHookEmu = libYuzu.setHook;
+// libUI.js is the PC tool's settings window: no window here. Scripts read ui.config, which
+// takes each option's defaultValue when the script calls ui.open().
+var libUI = {
+  config: {},
+  options: [],
+  open: function () {
+    for (var i = 0; i < this.options.length; i++) {
+      var o = this.options[i];
+      if (o && o.id !== undefined && this.config[o.id] === undefined) this.config[o.id] = o.defaultValue;
+    }
+    var done = { then: function (f) { if (f) f(); return done; }, catch: function () { return done; } };
+    return done;
+  }
+};
 function __hookCount() { return __hookKeys.length; }
 function __hookAddr(i) { return __hookKeys[i]; }
 function __hit(i) {
@@ -278,6 +292,7 @@ function require(name) {
   var base = String(name).replace(/^.*[\/\\]/, '');
   base = base.replace(/[^A-Za-z0-9._-]/g, '_'); // file names are ASCII-only (build_hook_scripts.js)
   if (base === 'libYuzu.js' || base === 'libRyujinx.js' || base === 'libRyujinx.cjs') return libYuzu;
+  if (base === 'libUI.js') return libUI;
   if (__libs[base]) return __libs[base];
   var saveM = module, saveE = exports;
   module = { exports: {} }; exports = module.exports;
