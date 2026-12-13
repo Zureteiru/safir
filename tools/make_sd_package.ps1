@@ -63,8 +63,6 @@ touch_scan=1
 ; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves
 ; ~0.4-0.7 MB; the popup is hidden while scanning). Experimental.
 share_popup_memory=0
-; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).
-save_scans=0
 ; 1: text hooks. For games with a script in sdmc:/switch/safir/hooks/ Safir reads the text
 ; from the game itself, so opening it shows the words at once. Uses ~230 KB. Off with cheats.
 text_hook=1

@@ -1,10 +1,8 @@
 #!/usr/bin/env node
-// Safir hook fixes: sign and publish fixes, read debug reports. Node only (no packages).
+// Sign local hook fixes. No network access.
 //
 //   node tools/fixes/safir_fixes.js keygen            make the signing key (once, on the owner's PC)
 //   node tools/fixes/safir_fixes.js build <title id>   fixes/<title id>/ -> dist/fixes/<title id>.fix (signed)
-//   node tools/fixes/safir_fixes.js publish <title id> build, then upload to the fix server (KV)
-//   node tools/fixes/safir_fixes.js reports [title id] list the debug reports consoles sent
 //
 // A fix folder fixes/<title id>/ holds any of:
 //   relocs.txt    lines "<game ver> <script ver> <old emu hex> <new emu hex>" (hooks/relocs.txt without the title)
@@ -13,19 +11,16 @@
 //
 // The private key lives in %USERPROFILE%\.safir\fix_signing_key.pem (never in the repo); keygen
 // writes the public key into include/safir_fix_pubkey.h, which the Switch build compiles in.
-// Wrangler: $WRANGLER, else server/node_modules/.bin/wrangler, else "npx wrangler".
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..', '..');
 const KEY = process.env.SAFIR_FIX_KEY || path.join(os.homedir(), '.safir', 'fix_signing_key.pem'); // env: tests
 const PUBH = path.join(ROOT, 'include', 'safir_fix_pubkey.h');
 const OUT = path.join(ROOT, 'dist', 'fixes');
-const SERVER = path.join(ROOT, 'server');
 
 function die(msg) { console.error(msg); process.exit(1); }
 function tidArg(a) {
@@ -92,32 +87,7 @@ function build(tid) {
   return out;
 }
 
-function wrangler(args) {
-  const local = path.join(SERVER, 'node_modules', '.bin', process.platform === 'win32' ? 'wrangler.cmd' : 'wrangler');
-  const w = process.env.WRANGLER || (fs.existsSync(local) ? local : null);
-  const opts = { cwd: SERVER, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], shell: process.platform === 'win32' };
-  return w ? execFileSync(w, args, opts) : execFileSync('npx', ['wrangler', ...args], opts);
-}
-
-function publish(tid) {
-  const file = build(tid);
-  wrangler(['kv', 'key', 'put', '--binding', 'FIXES', '--remote', `fix:${tid}`, '--path', file]);
-  console.log(`published fix:${tid}`);
-}
-
-function reports(tid) {
-  const prefix = 'report:' + (tid || '');
-  const keys = JSON.parse(wrangler(['kv', 'key', 'list', '--binding', 'FIXES', '--remote', '--prefix', prefix]));
-  if (keys.length === 0) { console.log('no reports'); return; }
-  for (const k of keys) {
-    console.log(`==== ${k.name}`);
-    console.log(wrangler(['kv', 'key', 'get', '--binding', 'FIXES', '--remote', k.name, '--text']).trimEnd());
-  }
-}
-
 const [cmd, arg] = process.argv.slice(2);
 if (cmd === 'keygen') keygen();
 else if (cmd === 'build') build(tidArg(arg));
-else if (cmd === 'publish') publish(tidArg(arg));
-else if (cmd === 'reports') reports(arg ? tidArg(arg) : '');
-else die('usage: safir_fixes.js keygen | build <title id> | publish <title id> | reports [title id]');
+else die('usage: safir_fixes.js keygen | build <title id>');

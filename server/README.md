@@ -1,45 +1,12 @@
-# Safir fix server
+# Safir manual downloads
 
-A Cloudflare Worker with one KV namespace, at `http://safir-fixes.yarak.workers.dev`.
+The public Worker only mirrors signed GitHub release assets on request. It has no storage binding or application logging. The old report and per-title fix routes return 404, including for older clients. Previously submitted reports retain their original 90-day expiry.
 
-| Request | Answer |
-|---|---|
-| `GET /v1/dictionaries/{manifest.bin,dict.bin,pitch.bin,credits.txt}` | Signed dictionary pack mirrored from a fixed GitHub release |
-| `GET /v1/fix/<title id>` | the title's signed fix file, or 404 |
-| `POST /v1/report` | stores a debug report (text, at most 4 KB, 90 days, at most 300 a day: the free plan has 1000 KV writes a day) |
+- `GET /v1/dictionaries/{manifest.bin,dict.bin,pitch.bin,credits.txt}` uses a pinned dictionary release.
+- `GET /v1/app/manifest.bin` uses the latest release’s signed software manifest.
+- `GET /v1/app/<version>/safir.ovl` uses the corresponding release tag. Build 2026121304 maps to v0.4.
 
-The Worker holds no key: fixes are signed on the owner's PC and Safir checks the signature
-against the key compiled into it (`include/safir_fix_pubkey.h`). That is why plain HTTP is
-fine (the console has no TLS). Reports keep no IP address.
-
-## Owner tasks
-
-1. Once: make the signing key. The private key goes to `%USERPROFILE%\.safir\fix_signing_key.pem`
-   (back it up, never commit it); the public key goes into `include/safir_fix_pubkey.h`.
-   ```
-   node tools/fixes/safir_fixes.js keygen
-   ```
-   Then rebuild Safir (`build_switch.ps1`). A build with the all-zero header downloads no fixes.
-   The report endpoint takes POSTs from anyone (no login: consoles have no account). The daily
-   cap keeps abuse from using up the KV writes that publishing needs.
-2. Make a fix: a folder `fixes/<title id>/` with `relocs.txt` (`<game ver> <script ver> <old emu> <new emu>`),
-   `index.txt` (a script name, for games without a 0xDC00 script) and/or `*.js` scripts. Publish:
-   ```
-   node tools/fixes/safir_fixes.js publish <title id>
-   ```
-3. Read reports: `node tools/fixes/safir_fixes.js reports [title id]`.
-4. Change the Worker: `npx wrangler deploy` in `server/`.
-
-Wrangler for the tool: `$WRANGLER`, else `server/node_modules/.bin/wrangler`, else `npx wrangler`.
-
-## On the console
-
-Settings > "Download hook fixes" and "Send hook reports", both off by default
-(`fix_download`, `fix_report` in `config.ini`). Downloads happen at game start; a fix is kept
-in `sdmc:/config/safir/fixes/<title id>.fix` and checked again each time it is used. Scripts
-are looked up in `hooks/local/`, then the fix, then `hooks/`. A report is sent when a game's
-script loads no working hooks, or (after the game closes) when its hooks hit but give no
-Japanese text.
+The Switch verifies downloaded files locally. Keep the signing key off the Worker. Deploy from this directory with `npx wrangler deploy`. Check both manifests and confirm that POST requests return 404.
 
 ## Publishing dictionary updates
 
@@ -50,8 +17,6 @@ Japanese text.
 
 ## Publishing software updates
 
-`GET /v1/app/manifest.bin` mirrors `safir-manifest.bin` from the latest GitHub release; `GET /v1/app/<version>/safir.ovl` mirrors `safir.ovl` from the `app-<version>` release. Settings → Safir software update installs a newer signed overlay, keeps the old one as `switch/safir/safir.ovl.bak` and restarts.
-
 1. Raise `SAFIR_APP_VERSION` in `include/safir_version.h` (YYYYMMDDNN, always increasing). Run the fast gate and `build_switch.ps1`.
 2. Run `node tools/app_release.js YYYYMMDDNN`. It checks that `dist/safir.ovl` carries that version.
-3. Publish `dist/app-YYYYMMDDNN/safir.ovl` and `safir-manifest.bin` in a GitHub release tagged `app-YYYYMMDDNN`, marked latest. Dictionary releases stay `--latest=false`. No Worker change is needed.
+3. Publish `dist/app-YYYYMMDDNN/safir.ovl` and `safir-manifest.bin` in a GitHub release tagged `app-YYYYMMDDNN`, marked latest. Dictionary releases stay `--latest=false`. For a named release such as v0.4, map the build number to that tag in the Worker before publishing.

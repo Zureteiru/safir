@@ -57,55 +57,16 @@ typedef struct {
     u64 rearm_at;
     u64 hit_title; /* the title emit() files text under */
     unsigned js_errors;
-    unsigned hits, sent, kept; /* for the status line: breakpoint hits, texts the scripts sent, texts kept */
-    u8 raw[2][16];             /* the last two hits: first bytes at x0 (status line, finding encodings) */
-    char last_sent[2][25];     /* the start of the last two texts the scripts sent */
-    volatile bool rehook;      /* cmd file: detach and attach again (new scripts, relocs.txt) */
-    volatile bool reload;      /* cmd file: the UI reads config.ini again (text_hook_take_reload) */
-    volatile bool shot;        /* cmd file: the UI saves its framebuffer (text_hook_take_shot) */
-    volatile bool state;       /* cmd file: write state.txt (text_hook_take_state) */
-    volatile bool hide;        /* cmd file: hide the overlay (text_hook_take_hide) */
-    volatile uint64_t key_mask;/* cmd file: pending HidNpadButton_* mask (text_hook_take_key) */
-    u64 next_cmd;              /* when to look for the cmd file again */
-    u64 awake_until, next_report;
-    Result idle_rc;
-    unsigned idle_reports;
-
-    /* Fix server (fix_net.h), both opt-in and changeable while running (Settings). */
-    volatile bool fix_download, fix_report;
     char *fix_buf;             /* the title's verified fix file, only while attach() loads the script */
     const char *fix_body;
     size_t fix_body_len;
-    char fix_note[96];         /* the last fix server result, for the status line */
-    char report[1024];         /* a report waiting for the game to close (never sent while attached) */
-    u64 reported_pid;          /* one report per game run */
+    char fix_note[96]; /* Local signature check result. */
     char ver[24];              /* the attached game's version */
 } TextHookState;
 
 static TextHookState g;
 
 static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; }
-
-/* sdmc:/switch/safir/hooks.log: every status change, also while the overlay is hidden (the UI's
- * events.log only sees what it shows). Only this thread writes it, so it needs no lock. The
- * last load's lines become hooks.prev.log; at 300 lines the file starts again. */
-static void hook_log(const char *line) {
-    static unsigned lines = 0;
-    static bool started = false;
-    static u64 t0 = 0;
-    if (!started) {
-        remove("sdmc:/switch/safir/hooks.prev.log");
-        rename("sdmc:/switch/safir/hooks.log", "sdmc:/switch/safir/hooks.prev.log");
-        t0 = now_ms();
-    }
-    FILE *f = fopen("sdmc:/switch/safir/hooks.log", (!started || lines >= 300) ? "w" : "a");
-    if (!f) return;
-    if (lines >= 300) lines = 0;
-    started = true;
-    fprintf(f, "%8llu ms  %s\n", (unsigned long long)(now_ms() - t0), line);
-    fclose(f);
-    lines++;
-}
 
 static void set_status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void set_status(const char *fmt, ...) {
@@ -121,7 +82,6 @@ static void set_status(const char *fmt, ...) {
         g.status_gen++;
     }
     mutexUnlock(&g.mx);
-    if (changed) hook_log(b);
 }
 
 /* ---- the debugged process ---- */
@@ -146,7 +106,7 @@ static int proc_step(void *user, uint64_t tid) {
     return R_SUCCEEDED(svcSetDebugThreadContext(g.dbg, tid, &ctx, SINGLE_STEP_SET)) ? 0 : -1;
 }
 
-/* ---- the title's fix from the fix server (sdmc:/config/safir/fixes/<tid>.fix) ---- */
+/* Locally installed signed file (sdmc:/config/safir/fixes/<tid>.fix). */
 static void fix_drop(void) {
     if (g.fix_buf) g.cfg.release(g.fix_buf);
     g.fix_buf = NULL;
@@ -197,7 +157,7 @@ static char *js_load_file(void *user, const char *name, size_t *len) {
     (void)user;
     char path[256];
     if (strchr(name, '/') || strchr(name, '\\')) return NULL;
-    /* Order: hooks/local/ (by hand), the fix server's fix, hooks/ (0xDC00). */
+    /* Order: hooks/local/, signed file, hooks/ (0xDC00). */
     snprintf(path, sizeof(path), "%slocal/%s", g.cfg.dir, name);
     FILE *lf = fopen(path, "rb");
     if (lf) fclose(lf);
@@ -246,11 +206,7 @@ static void js_emit(void *user, const char *utf8, size_t len) {
         safir_hook_text_reset(&g.text);
         g.text_title = g.hit_title;
     }
-    g.sent++;
-    memcpy(g.last_sent[0], g.last_sent[1], sizeof(g.last_sent[1]));
-    snprintf(g.last_sent[1], sizeof(g.last_sent[1]), "%.*s",
-             (int)(len < sizeof(g.last_sent[1]) - 1 ? len : sizeof(g.last_sent[1]) - 1), utf8);
-    if (safir_hook_text_push(&g.text, utf8, len, now_ms(), SAFIR_HOOK_JOIN_MS)) g.kept++;
+    safir_hook_text_push(&g.text, utf8, len, now_ms(), SAFIR_HOOK_JOIN_MS);
     mutexUnlock(&g.mx);
 }
 static uint64_t js_now(void *user) {
@@ -359,64 +315,6 @@ static bool is_code(u64 addr) {
            (mi.perm & Perm_Rx) == Perm_Rx;
 }
 
-/* Research aid, opt-in: when the folder sdmc:/config/safir/dump/ exists, the main program's code
- * and read-only data (from the second code module up to the next one) go to
- * <tid>_<version>.bin once per version, with the regions in <tid>_<version>.txt. Used to find
- * where a hook moved after a game update. The game is stopped while it writes; the script arena
- * is the buffer (nothing else uses it yet). */
-static void dump_code(u64 pid, const char *tid, const char *ver) {
-    char bin[160], txt[160];
-    snprintf(bin, sizeof(bin), "sdmc:/config/safir/dump/%s_%s.bin", tid, ver);
-    snprintf(txt, sizeof(txt), "sdmc:/config/safir/dump/%s_%s.txt", tid, ver);
-    FILE *f = fopen(txt, "rb");
-    if (f) { fclose(f); return; } /* done for this version */
-    FILE *t = fopen(txt, "w");
-    if (!t) return; /* no dump folder: off */
-    FILE *b = fopen(bin, "wb");
-    if (!b) { fclose(t); return; }
-    Handle h;
-    if (R_FAILED(svcDebugActiveProcess(&h, pid))) {
-        fprintf(t, "attach failed\n");
-        fclose(b);
-        fclose(t);
-        return;
-    }
-    DebugEventInfo ev;
-    while (R_SUCCEEDED(svcGetDebugEvent(&ev, h))) {}
-    u64 addr = 0, first = 0, total = 0;
-    int rx = 0;
-    for (int guard = 0; guard < 4096; ++guard) {
-        MemoryInfo mi;
-        u32 pi;
-        if (R_FAILED(svcQueryDebugProcessMemory(&mi, &pi, h, addr))) break;
-        const bool code = (mi.type & 0xFF) == MemType_CodeStatic;
-        const bool isrx = code && (mi.perm & Perm_Rx) == Perm_Rx;
-        if (isrx) {
-            if (rx == 0) first = mi.addr;
-            rx++;
-        }
-        if (rx > 2) break; /* the module after main */
-        if (rx == 2 && code && (mi.perm & Perm_R)) {
-            fprintf(t, "region +%llx size %llx perm %x at file %llx\n", (unsigned long long)(mi.addr - first),
-                    (unsigned long long)mi.size, (unsigned)mi.perm, (unsigned long long)total);
-            for (u64 o = 0; o < mi.size;) {
-                const u64 n = mi.size - o < g.cfg.arena_bytes ? mi.size - o : g.cfg.arena_bytes;
-                if (R_FAILED(svcReadDebugProcessMemory(g.cfg.arena, h, mi.addr + o, n))) memset(g.cfg.arena, 0, n);
-                fwrite(g.cfg.arena, 1, n, b);
-                o += n;
-            }
-            total += mi.size;
-        }
-        const u64 next = mi.addr + mi.size;
-        if (next <= addr) break;
-        addr = next;
-    }
-    svcCloseHandle(h); /* the game runs on */
-    fprintf(t, "total %llx\n", (unsigned long long)total);
-    fclose(b);
-    fclose(t);
-}
-
 /* Every relocation for this title and version: the fix's lines, then hooks/relocs.txt. */
 typedef void (*RelocFn)(const SafirHookReloc *r, void *ctx);
 static void reloc_each(const char *tid, const char *ver, RelocFn fn, void *ctx) {
@@ -497,7 +395,6 @@ static bool handle_event(const DebugEventInfo *ev, bool *stopped) {
         return true;
     }
     /* A hit: the thread's registers go to the script's handler. */
-    g.hits++;
     if (g.eng.bp[bp].rearm && g.rearm_at == 0) g.rearm_at = now_ms() + REARM_MS;
     if (!g.js_open) return true;
     ThreadContext ctx;
@@ -508,8 +405,6 @@ static bool handle_event(const DebugEventInfo *ev, bool *stopped) {
     regs[30] = ctx.lr;
     regs[31] = ctx.sp;
     regs[32] = ctx.pc.x;
-    memcpy(g.raw[0], g.raw[1], sizeof(g.raw[1]));
-    if (R_FAILED(svcReadDebugProcessMemory(g.raw[1], g.dbg, regs[0], sizeof(g.raw[1])))) memset(g.raw[1], 0, sizeof(g.raw[1]));
     if (safir_js_hit(&g.js, g.eng.bp[bp].id, regs) != 0) g.js_errors++;
     return true;
 }
@@ -557,11 +452,9 @@ static void detach(const char *why) {
     if (why) set_status("%s", why);
 }
 
-/* Prepares and attaches to the game in process pid. false: nothing to hook there.
- * *had_script: a script was found (a failure then is worth a report). */
-static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver, bool *had_script) {
+/* Prepare and attach to the running game. */
+static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver) {
     char script[200];
-    *had_script = false;
     const bool have_ver = ver[0] != 0;
     unsigned arena_kb = 0;
     if (!script_for(title, script, sizeof(script), &arena_kb)) {
@@ -573,8 +466,6 @@ static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver, bool *h
                    (unsigned)(g.cfg.arena_bytes / 1024));
         return false;
     }
-    *had_script = true;
-    dump_code(pid, tid, have_ver ? ver : "unknown"); /* games with a script only */
 
     SafirJsHost h;
     memset(&h, 0, sizeof(h));
@@ -683,49 +574,15 @@ static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver, bool *h
     return true;
 }
 
-/* The status line with the hit counts and the last two hits (also the debug report's body). */
-static void format_status(char *buf, size_t cap) {
-    char hex[2][2 * sizeof(g.raw[0]) + 1];
-    for (int h = 0; h < 2; ++h)
-        for (size_t i = 0; i < sizeof(g.raw[0]); ++i) snprintf(hex[h] + 2 * i, 3, "%02x", g.raw[h][i]);
-    snprintf(buf, cap, "%s; hits %u, sent %u, kept %u, errors %u%s%.48s; x0 %s then %s; sent \"%s\" then \"%s\"",
-             g.status, g.hits, g.sent, g.kept, g.js_errors, g.js_errors ? ": " : "", g.js_errors ? g.js.err : "",
-             hex[0], hex[1], g.last_sent[0], g.last_sent[1]);
-}
-
-/* A debug report (Settings: Send hook reports): kept until the game is not attached. */
-static void report_compose(const char *tid, const char *ver) {
-    char st[480];
-    format_status(st, sizeof(st));
-    snprintf(g.report, sizeof(g.report), "safir build " __DATE__ "\ntitle %s\nversion %s\nstatus %s\n", tid,
-             ver[0] ? ver : "unknown", st);
-}
-static void report_send(void) {
-    if (!g.report[0]) return;
-    char note[96];
-    safir_fix_report(g.report, strlen(g.report), note, sizeof(note));
-    snprintf(g.fix_note, sizeof(g.fix_note), "%s", note);
-    g.report[0] = 0;
-}
-
 static bool attach(u64 pid, u64 title) {
     char tid[17];
     snprintf(tid, sizeof(tid), "%016llX", (unsigned long long)title);
     if (!game_version(title, g.ver, sizeof(g.ver))) g.ver[0] = 0;
     g.fix_note[0] = 0;
-    /* The fix server first (opt-in): the arena is free until the script engine opens. */
-    if (g.fix_download) safir_fix_fetch(tid, g.ver, g.cfg.arena, g.cfg.arena_bytes, g.fix_note, sizeof(g.fix_note));
     fix_load(tid);
-    bool had_script = false;
-    const bool ok = attach_inner(pid, title, tid, g.ver, &had_script);
+    const bool ok = attach_inner(pid, title, tid, g.ver);
     fix_drop(); /* the script and the relocations are loaded */
     if (!ok) {
-        if (had_script && g.fix_report && g.reported_pid != pid) {
-            g.hits = g.sent = g.kept = 0;
-            report_compose(tid, g.ver);
-            g.reported_pid = pid;
-            report_send();
-        }
         if (g.fix_note[0]) {
             char st[sizeof(g.status)];
             snprintf(st, sizeof(st), "%s", g.status);
@@ -735,148 +592,12 @@ static bool attach(u64 pid, u64 title) {
     return ok;
 }
 
-/* sdmc:/switch/safir/cmd, written over FTP while the game runs:
- * "rehook", "reload", "restart", "unload", "show", "hide", "shot", "state", "key <NAME>".
- * Looked for every 300 ms; removed before it is acted on, so it is never acted on twice. */
-#define CMD_PATH "sdmc:/switch/safir/cmd"
-static uint64_t parse_cmd_key(const char *s) {
-    static const struct { const char *name; uint64_t mask; } keys[] = {
-        { "A", HidNpadButton_A }, { "B", HidNpadButton_B }, { "X", HidNpadButton_X }, { "Y", HidNpadButton_Y },
-        { "L", HidNpadButton_L }, { "R", HidNpadButton_R }, { "ZL", HidNpadButton_ZL }, { "ZR", HidNpadButton_ZR },
-        { "LEFT", HidNpadButton_Left }, { "RIGHT", HidNpadButton_Right },
-        { "UP", HidNpadButton_Up }, { "DOWN", HidNpadButton_Down },
-        { "PLUS", HidNpadButton_Plus }, { "MINUS", HidNpadButton_Minus },
-    };
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
-        if (strcmp(s, keys[i].name) == 0) return keys[i].mask;
-    }
-    return 0;
-}
-
-/* Test-only, renewed by an explicit command. No persistent settings or held
- * service handles. Like NOLED, report activity through idle:sys every 30s. */
-static void report_activity(u64 t) {
-    if (t >= g.awake_until || t < g.next_report) return;
-    g.next_report = t + 30000;
-    Service idle = {0};
-    /* Tesla closes its SM session after initServices. */
-    g.idle_rc = smInitialize();
-    if (R_FAILED(g.idle_rc)) return;
-    g.idle_rc = smGetService(&idle, "idle:sys");
-    smExit();
-    if (R_SUCCEEDED(g.idle_rc)) {
-        g.idle_rc = serviceDispatch(&idle, 5);
-        serviceClose(&idle);
-        if (R_SUCCEEDED(g.idle_rc)) g.idle_reports++;
-    }
-}
-
-static void write_hook_state_file(void) {
-    FILE *f = fopen("sdmc:/switch/safir/hook_state.txt", "w");
-    if (!f) return;
-    const u64 now = now_ms();
-    const unsigned remaining = g.awake_until > now ? (unsigned)((g.awake_until - now + 999) / 1000) : 0;
-    if (!g.started) {
-        fprintf(f, "open=1\ntitle_id=0000000000000000\nawake_seconds=%u\nidle_reports=%u\nidle_rc=0x%x\nstatus=text hooks off\n",
-                remaining, g.idle_reports, (unsigned)g.idle_rc);
-        fclose(f);
-        return;
-    }
-    char st[sizeof(g.status)];
-    mutexLock(&g.mx);
-    snprintf(st, sizeof(st), "%s", g.status);
-    const u64 tid = g.text_title ? g.text_title : g.title;
-    const u32 seq = g.text.seq;
-    mutexUnlock(&g.mx);
-    SetSysSleepSettings sleep_cfg = {0};
-    Result sleep_rc = setsysGetSleepSettings(&sleep_cfg);
-    static const int handheld_min[] = {1, 3, 5, 10, 30, -1};
-    static const int docked_min[] = {60, 120, 180, 360, 720, -1};
-    fprintf(f, "open=%d\nawake_seconds=%u\nidle_reports=%u\nidle_rc=0x%x\n",
-            (g.cfg.is_open && g.cfg.is_open()) ? 1 : 0, remaining, g.idle_reports, (unsigned)g.idle_rc);
-    fprintf(f, "title_id=%016llX\nver=%s\nhits=%u\nsent=%u\nkept=%u\nerrors=%u\nseq=%u\nstatus=%s\n",
-            (unsigned long long)tid, g.ver, g.hits, g.sent, g.kept,
-            g.js_errors, (unsigned)seq, st);
-    if (R_SUCCEEDED(sleep_rc) && (unsigned)sleep_cfg.handheld_sleep_plan < 6 &&
-        (unsigned)sleep_cfg.console_sleep_plan < 6)
-        fprintf(f, "handheld_sleep_minutes=%d\ndocked_sleep_minutes=%d\n",
-                handheld_min[sleep_cfg.handheld_sleep_plan], docked_min[sleep_cfg.console_sleep_plan]);
-    else
-        fprintf(f, "sleep_query_error=0x%x\n", (unsigned)sleep_rc);
-    fclose(f);
-}
-
-static void check_cmd(void (*on_restart)(void), void (*on_unload)(void)) {
-    const u64 t = now_ms();
-    if (t < g.next_cmd) return;
-    g.next_cmd = t + 300;
-    report_activity(t);
-    FILE *f = fopen(CMD_PATH, "rb");
-    if (!f) return;
-    char b[128];
-    const size_t n = fread(b, 1, sizeof(b) - 1, f);
-    fclose(f);
-    remove(CMD_PATH);
-    b[n] = 0;
-    bool will_open = g.cfg.is_open ? (g.cfg.is_open() != 0) : true;
-    char *cur = b;
-    while (*cur) {
-        while (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n' || *cur == ';') cur++;
-        if (!*cur) break;
-        char *end = cur;
-        while (*end && *end != '\r' && *end != '\n' && *end != ';') end++;
-        char saved = *end;
-        *end = 0;
-        while (end > cur && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-        if (strcmp(cur, "rehook") == 0) g.rehook = true;
-        else if (strcmp(cur, "keepawake") == 0) {
-            g.awake_until = t + 600000;
-            g.next_report = t;
-            report_activity(t);
-        } else if (strcmp(cur, "allowidle") == 0) g.awake_until = 0;
-        else if (strcmp(cur, "reload") == 0) g.reload = true;
-        else if (strcmp(cur, "shot") == 0) g.shot = true;
-        else if (strcmp(cur, "state") == 0) {
-            g.state = true;
-            write_hook_state_file();
-        } else if (strcmp(cur, "show") == 0) {
-            will_open = true;
-            if (g.cfg.on_show) g.cfg.on_show();
-        } else if (strcmp(cur, "hide") == 0) {
-            if (will_open) g.hide = true;
-        } else if (strncmp(cur, "key ", 4) == 0) {
-            const char *arg = cur + 4;
-            while (*arg == ' ' || *arg == '\t') arg++;
-            const uint64_t km = parse_cmd_key(arg);
-            if (km && will_open) g.key_mask |= km;
-        } else if (strcmp(cur, "unload") == 0) {
-            void (*fn)(void) = on_unload ? on_unload : g.cfg.on_unload;
-            if (fn) fn();
-        } else if (strcmp(cur, "restart") == 0 && on_restart) {
-            on_restart();
-        }
-        cur = saved ? end + 1 : end;
-    }
-}
-
-void text_hook_poll_cmd(void (*on_restart)(void), void (*on_unload)(void)) {
-    if (!g.started) check_cmd(on_restart, on_unload); /* else the hook thread reads the cmd file */
-}
-
 static void hook_thread(void *arg) {
     (void)arg;
     g.dbg = INVALID_HANDLE;
     u64 next_check = 0, last_tick = 0;
     while (!g.quit) {
-        check_cmd(g.cfg.on_restart, g.cfg.on_unload);
-        if (g.rehook) { /* cmd file: new scripts or relocs.txt, read them again */
-            g.rehook = false;
-            if (g.dbg != INVALID_HANDLE) detach("Text hooks: rehook");
-            g.failed_pid = 0;
-            continue;
-        }
         if (g.dbg == INVALID_HANDLE) {
-            report_send(); /* a report kept while the game ran */
             u64 pid = 0, title = 0;
             if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) {
                 g.failed_pid = 0;
@@ -909,13 +630,6 @@ static void hook_thread(void *arg) {
         }
         if (t >= next_check) { /* the game quit or another one runs */
             next_check = t + 1000;
-            /* Hooks that hit but give no Japanese text: worth a report (sent once the game closes). */
-            if (g.fix_report && g.reported_pid != g.pid && g.hits >= 4 && g.kept == 0) {
-                char tid[17];
-                snprintf(tid, sizeof(tid), "%016llX", (unsigned long long)g.title);
-                report_compose(tid, g.ver);
-                g.reported_pid = g.pid;
-            }
             u64 pid = 0;
             if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid != g.pid) detach("Text hooks: game closed");
         }
@@ -928,8 +642,6 @@ int text_hook_start(const TextHookCfg *cfg) {
     memset(&g, 0, sizeof(g));
     g.cfg = *cfg;
     g.dbg = INVALID_HANDLE;
-    g.fix_download = cfg->fix_download != 0;
-    g.fix_report = cfg->fix_report != 0;
     mutexInit(&g.mx);
     safir_hook_text_reset(&g.text);
     snprintf(g.status, sizeof(g.status), "Text hooks: starting");
@@ -943,45 +655,6 @@ int text_hook_start(const TextHookCfg *cfg) {
     }
     g.started = true;
     return 0;
-}
-
-void text_hook_rehook(void) {
-    if (g.started) g.rehook = true; /* the hook thread detaches and attaches itself */
-}
-
-int text_hook_take_shot(void) {
-    if (!g.shot) return 0;
-    g.shot = false;
-    return 1;
-}
-
-int text_hook_take_reload(void) {
-    if (!g.reload) return 0;
-    g.reload = false;
-    return 1;
-}
-
-int text_hook_take_state(void) {
-    if (!g.state) return 0;
-    g.state = false;
-    return 1;
-}
-
-int text_hook_take_hide(void) {
-    if (!g.hide) return 0;
-    g.hide = false;
-    return 1;
-}
-
-uint64_t text_hook_take_key(void) {
-    const uint64_t km = g.key_mask;
-    g.key_mask = 0;
-    return km;
-}
-
-void text_hook_set_online(int download, int report) {
-    g.fix_download = download != 0; /* read at the next game start */
-    g.fix_report = report != 0;
 }
 
 void text_hook_stop(void) {
@@ -1027,8 +700,8 @@ void text_hook_status(char *buf, size_t cap, uint32_t *gen) {
         return;
     }
     mutexLock(&g.mx);
-    if (g.hits || g.js_errors) format_status(buf, cap);
+    if (g.js_errors) snprintf(buf, cap, "%s (script errors %u)", g.status, g.js_errors);
     else snprintf(buf, cap, "%s", g.status);
-    if (gen) *gen = g.status_gen + g.hits + g.sent + g.js_errors; /* changes with every count */
+    if (gen) *gen = g.status_gen + g.js_errors;
     mutexUnlock(&g.mx);
 }

@@ -28,36 +28,7 @@ typedef struct TextHookCfg {
     /* config.ini text_hook_any_version=1: when the script has no addresses for the running
      * version, use its default version's addresses anyway (to test whether they still fit). */
     int any_version;
-    /* Fix server (switch/fix_net.h), both off unless the user turns them on: download the
-     * running game's signed fix at game start; send a short debug report when its hooks fail. */
-    int fix_download;
-    int fix_report;
-    /* cmd file "restart": called on the hook thread; the overlay loads safir.ovl again. */
-    void (*on_restart)(void);
-    /* cmd file unattended test controls (all optional). */
-    void (*on_show)(void);
-    void (*on_unload)(void);
-    int (*is_open)(void);
 } TextHookCfg;
-
-/* Settings: the two fix server switches, from the next game start on. */
-void text_hook_set_online(int download, int report);
-/* Detach and attach again (scripts, relocs.txt or fixes changed). The hook thread also does
- * this when sdmc:/switch/safir/cmd says "rehook" (written over FTP while the game runs). */
-void text_hook_rehook(void);
-/* 1 once after the cmd file said "reload": the UI reads config.ini again. */
-int text_hook_take_reload(void);
-/* 1 once after the cmd file said "shot": the UI saves its framebuffer (switch/safir/shot.fb). */
-int text_hook_take_shot(void);
-/* 1 once after the cmd file said "state": the UI writes switch/safir/state.txt. */
-int text_hook_take_state(void);
-/* 1 once after the cmd file said "hide": the UI hides the overlay. */
-int text_hook_take_hide(void);
-/* Pending injected HidNpadButton_* mask from cmd file "key <NAME>", 0 if none. */
-uint64_t text_hook_take_key(void);
-/* The UI thread calls this while the hooks are off (no hook thread): it reads the cmd file
- * itself, at most once every 300 ms, so cmd controls still work while shown. */
-void text_hook_poll_cmd(void (*on_restart)(void), void (*on_unload)(void));
 
 /* Starts the thread. 0 on success. */
 int text_hook_start(const TextHookCfg *cfg);

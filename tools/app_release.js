@@ -1,6 +1,6 @@
 // Sign a software update: dist/app-<version>/{safir.ovl,safir-manifest.bin}.
 // Raise SAFIR_APP_VERSION in include/safir_version.h and build first. The signing key stays on
-// the maintainer's PC. Publish both files in a GitHub release tagged app-<version>, marked latest.
+// the maintainer's PC. Publish both files in a GitHub release marked latest. See server/README.md for the tag mapping.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');

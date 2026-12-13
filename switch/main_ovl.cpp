@@ -27,7 +27,6 @@ extern "C" {
 #include "safir_hook.h"
 #include "safir_hook_layout.h"
 #include "safir_pitch.h"
-#include "fix_net.h"
 #include "dict_update.h"
 #include "safir_version.h"
 #include "safir_js.h"
@@ -164,8 +163,6 @@ static const char *s_ocr_normal_names[] = { "VOCR6.2_N_w8g2.vocr", "VOCR6.2_N_w8
 /* config.ini ocr_model: auto (Normal when the heap has room for it, else Small), small, normal. */
 enum { OCR_MODEL_AUTO = 0, OCR_MODEL_SMALL = 1, OCR_MODEL_NORMAL = 2, OCR_MODEL_LARGE = 3 };
 static int s_ocr_model_pref = OCR_MODEL_AUTO;
-/* config.ini save_scans=1: keep each scan's screenshot (scan_1..4.jpg in sdmc:/switch/safir/). */
-static bool s_save_scans = false;
 /* Chosen at start-up (choose_ocr_model): the file, and the heap block POOL_OCR_WEIGHTS lives in,
  * sized to that model. The Switch build has no static weights pool (SAFIR_OCR_WEIGHTS_EXTERNAL). */
 static char s_ocr_model_path[96] = "";
@@ -205,89 +202,13 @@ static void copy_utf8_trunc(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
-/* Writes what the OCR actually saw, so a failed scan can be reproduced on a PC:
- *   sdmc:/switch/safir/debug_screen.jpg  the full caps:sc screenshot
- *   sdmc:/switch/safir/debug_crop.pgm    the 2x grey crop handed to the recognizer */
-static void dump_debug_capture(const uint8_t *crop, uint16_t w, uint16_t h) {
-    FILE *f = fopen("sdmc:/switch/safir/debug_crop.pgm", "wb");
-    if (f) {
-        fprintf(f, "P5\n%u %u\n255\n", (unsigned)w, (unsigned)h);
-        fwrite(crop, 1, (size_t)w * h, f);
-        fclose(f);
-    }
-    /* No debug_screen.jpg any more: the JPEG lives in the OCR model's memory during a
-     * scan and is overwritten when the model is re-read. */
-}
-
-/* What the two-pass scan looked at, for bug reports: sdmc:/switch/safir/debug_scan.txt. */
-static void write_scan_log(const SafirScanPlan *plan, unsigned lines_read) {
-    FILE *f = fopen("sdmc:/switch/safir/debug_scan.txt", "w");
-    if (!f) return;
-    fprintf(f, "pass 1: %u candidate lines; pass 2: %u bands; %u Japanese lines read\n",
-            (unsigned)plan->pass1_lines, (unsigned)plan->count, lines_read);
-    for (unsigned j = 0; j < plan->count; ++j) {
-        const SafirScanBlock *b = &plan->blocks[j];
-        fprintf(f, "band %u: %ux%u at %u,%u, line %u px, scale %u, %s text\n", j, b->screen.w, b->screen.h,
-                b->screen.x, b->screen.y, b->line_h, b->scale, b->dark ? "dark" : "light");
-    }
-    fprintf(f, "%s\n", safir_ocr_vocr_last_error());
-    fclose(f);
-}
-
-/* Event log for bug reports: sdmc:/switch/safir/events.log, rewritten each time the overlay
- * loads. Records opens, closes, scan requests and what each scan read, to find why reopening
- * with the scan combo could show the previous scan (2026-11-05). At kMaxEvents lines the file
- * becomes events.prev.log and a new one starts, so a long session keeps its latest scans.
- * Main thread only; onHide() (which libtesla may call from its input thread) just counts. */
-static unsigned s_event_lines = 0;
-static const unsigned kMaxEvents = 400;
-static bool s_event_started = false;
-static u64 s_event_t0 = 0;
 static u32 s_scan_no = 0;
 static u32 s_hide_count = 0;
 static int s_overlay_visible = 0; /* 1 while shown (set in onShow, cleared in onHide on input/main thread) */
 static u32 s_hide_logged = 0;
-static const char *kEventsPath = "sdmc:/switch/safir/events.log";
-static const char *kEventsPrevPath = "sdmc:/switch/safir/events.prev.log";
-/* Held open for the length of a scan (evlog_hold), so a scan's 10-20 lines cost one open.
- * Never left open between scans: a FILE still open when sdmc is unmounted crashes exit(). */
-static FILE *s_event_file = nullptr;
-static bool s_event_hold = false;
-static void evlog_hold(bool hold) {
-    s_event_hold = hold;
-    if (!hold && s_event_file) {
-        fclose(s_event_file);
-        s_event_file = nullptr;
-    }
-}
-static void evlog(const char *fmt, ...) {
-    if (s_event_t0 == 0) s_event_t0 = armGetSystemTick();
-    if (s_event_lines >= kMaxEvents) {
-        if (s_event_file) { fclose(s_event_file); s_event_file = nullptr; }
-        remove(kEventsPrevPath);
-        rename(kEventsPath, kEventsPrevPath);
-        s_event_lines = 0;
-        s_event_started = false;
-    }
-    if (!s_event_started && s_event_lines == 0 && !s_event_file) {
-        /* First line of this load: the last load's log (e.g. up to "restart") becomes events.prev.log. */
-        remove(kEventsPrevPath);
-        rename(kEventsPath, kEventsPrevPath);
-    }
-    FILE *f = s_event_file;
-    if (!f) f = fopen(kEventsPath, s_event_started ? "a" : "w");
-    if (!f) return;
-    s_event_started = true;
-    fprintf(f, "%8llu ms  ", (unsigned long long)(armTicksToNs(armGetSystemTick() - s_event_t0) / 1000000ULL));
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    if (s_event_hold) s_event_file = f;
-    else fclose(f);
-    s_event_lines++;
-}
+// No event sink in public builds. The compiler drops diagnostic calls.
+static inline void evlog(const char *, ...) {}
+static inline void evlog_hold(bool) {}
 
 /* Reads only the 64-byte header. Returns entry count, or -1 with *why set. */
 static long probe_dict_header(const char *path, const char **why, uint16_t *flags = nullptr) {
@@ -483,7 +404,6 @@ static size_t framebuffer_cost(unsigned w, unsigned h) {
  * what made the old approach trade sharpness for memory. 640x384: 0.98 MB, 768x384: 1.18 MB. */
 static int s_forced_popup_width = 0; /* popup_width from config.ini; 0 = automatic */
 
-static char s_mem_head[256] = "";
 static size_t s_free_at_start = 0; /* largest free block before the framebuffers (KB in the notes) */
 
 /* nv transfer memory for the framebuffers (256 KB, allocated after the popup is chosen) plus
@@ -516,19 +436,6 @@ static void choose_popup_size(void) {
     tsl::cfg::FullScreenFbHeight = (u16)ph;
     snprintf(s_res_note, sizeof(s_res_note), "Popup %ux%u (%s), heap %zu KB free at start", pw, ph,
              s_forced_popup_width ? "config" : "auto", s_free_at_start / 1024);
-}
-
-/* For bug reports: what the overlay had to work with on this console. Written after
- * choose_shared_model, so the model line is there in shared mode too. */
-static void write_memory_log_head(void) {
-    snprintf(s_mem_head, sizeof(s_mem_head), "%s\n%s\ncapture block %zu KB, framebuffers %zu KB, reserve %zu KB\n",
-             s_res_note, s_ocr_model_note, kCaptureBlockBytes / 1024,
-             framebuffer_cost(tsl::cfg::FullScreenFbWidth, tsl::cfg::FullScreenFbHeight) / 1024, kPopupReserve / 1024);
-    FILE *f = fopen("sdmc:/switch/safir/memory.log", "w");
-    if (f) {
-        fputs(s_mem_head, f);
-        fclose(f);
-    }
 }
 
 /* First model file found under any data folder; size in *bytes. */
@@ -686,21 +593,6 @@ static void choose_ocr_model(size_t later_blocks) {
     snprintf(s_ocr_model_note, sizeof(s_ocr_model_note), nc ? "no memory for the OCR model (%zu KB free)"
                                                              : "no OCR model in sdmc:/switch/safir/ (%zu KB free)",
              free0 / 1024);
-}
-
-/* Lowest "largest free block" seen at a scan's peak, written to memory.log when it drops,
- * so a report shows how close the overlay came to running out (not just the start). */
-static size_t s_low_free = 0;
-static void note_heap_low(const char *when) {
-    size_t f = largest_free_block();
-    if (s_low_free != 0 && f >= s_low_free) return;
-    s_low_free = f;
-    FILE *fp = fopen("sdmc:/switch/safir/memory.log", "w");
-    if (fp) {
-        fprintf(fp, "%slowest free during scans: %zu KB (scan #%u, %s)\n", s_mem_head, f / 1024, (unsigned)s_scan_no,
-                when);
-        fclose(fp);
-    }
 }
 
 /* Instant scans (config.ini instant_scan=1, Settings "Instant scan"): a background thread
@@ -910,7 +802,6 @@ static bool run_scan_now_body(bool split) {
         evlog_hold(false);
         return false;
     }
-    note_heap_low("local OCR, capture buffers held");
     if (!scan_capture()) {
         finish_scan_body();
         return false;
@@ -1015,25 +906,9 @@ static void scan_process(void) {
     uint32_t pic_fp = 0;
     s_same_picture = false;
     if (R_SUCCEEDED(rc) && safir_capture_last_jpeg(&jpeg, &jpeg_size)) {
-        /* Which picture this scan read: a fingerprint in events.log on every scan (the same
-         * value twice in a row = the same screenshot), and with save_scans=1 the file itself
-         * for the last 4 scans (scan_1.jpg .. scan_4.jpg). Investigates "reopening with
-         * ZL+ZR shows the previous line": a stale capture, or a stale popup. */
+        // In-memory duplicate detection only.
         uint32_t fp = 2166136261u; /* FNV-1a */
         for (size_t i = 0; i < jpeg_size; ++i) fp = (fp ^ jpeg[i]) * 16777619u;
-        if (s_save_scans) {
-            char path[64];
-            snprintf(path, sizeof(path), "sdmc:/switch/safir/scan_%u.jpg", (unsigned)((s_scan_no - 1) % 4 + 1));
-            FILE *jf = fopen(path, "wb");
-            if (jf) {
-                fwrite(jpeg, 1, jpeg_size, jf);
-                fclose(jf);
-            }
-            evlog("scan #%u: screenshot %zu B, fingerprint %08x, saved as %s", (unsigned)s_scan_no, jpeg_size,
-                  (unsigned)fp, path);
-        } else {
-            evlog("scan #%u: screenshot %zu B, fingerprint %08x", (unsigned)s_scan_no, jpeg_size, (unsigned)fp);
-        }
         if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
         static uint32_t s_last_pic_fp = 0;
         static size_t s_last_pic_size = 0;
@@ -1136,7 +1011,6 @@ static void scan_process(void) {
         plan_rc = 0;
     } else if (memset(&ocr_res, 0, sizeof(ocr_res)), plan_rc == 0) {
         recognized = safir_ocr_vocr_recognize_plan(s_switch_ocr, crop_gray, &plan, &ocr_res);
-        write_scan_log(&plan, recognized ? ocr_res.line_count : 0u);
     } else {
         /* Raw-capture fallback (no JPEG) or a failed plan: the single half-resolution pass. */
         safir_crop_auto_invert(crop_gray, crop_w, crop_h);
@@ -1170,10 +1044,8 @@ static void scan_process(void) {
     evlog("scan #%u: %u lines, %u characters (plan %d)", (unsigned)s_scan_no, nlines, total_chars, plan_rc);
     if (total_chars == 0) {
         s_no_text = true;
-        if (plan_rc != 0) dump_debug_capture(crop_gray, crop_w, crop_h); /* else see debug_scan.txt */
         set_pill("No text found (%u ms)", (unsigned)s_last_scan_ms);
-        snprintf(s_detail, sizeof(s_detail), "%s\n%s\nSaved %s in sdmc:/switch/safir/", safir_ocr_vocr_last_error(),
-                 s_region_status, plan_rc != 0 ? "debug_crop.pgm" : "debug_scan.txt");
+        snprintf(s_detail, sizeof(s_detail), "%s\n%s", safir_ocr_vocr_last_error(), s_region_status);
         return;
     }
     hook_calibrate(); /* the textbox grid for hooked text, when this screen shows it */
@@ -1521,8 +1393,6 @@ static bool s_hook_on = true;
 static bool s_hook_panel_cfg = false;
 static bool s_pitch = false;
 static bool s_hook_any_version = false; /* config text_hook_any_version */
-static bool s_fix_download = false;     /* config fix_download: hook fixes from the fix server */
-static bool s_fix_report = false;       /* config fix_report: debug reports to the fix server */
 static bool s_hook_started = false;
 static bool s_hook_low_mem = false; /* on, but not enough memory at start */
 static void *s_hook_arena = nullptr;
@@ -1552,8 +1422,6 @@ static void save_config(const char *combo) {
                "line_finder=%s\n"
                "; 1: touching the screen with two fingers also opens Safir and scans (for games that use ZL+ZR).\n"
                "touch_scan=%d\n"
-               "; 1: keep each scan's screenshot as scan_1..4.jpg in sdmc:/switch/safir/ (for bug reports).\n"
-               "save_scans=%d\n"
                "; 1: instant scans. While Safir is hidden it watches the textbox and reads new text in the\n"
                "; background, so opening it shows the words at once. Uses ~110 KB and some battery.\n"
                "instant_scan=%d\n"
@@ -1564,17 +1432,12 @@ static void save_config(const char *combo) {
                "; version anyway (they often still fit after a small update). 0: no hooks then.\n"
                "text_hook_any_version=%d\n"
                "; Direct hook textbox skips capture. Pitch lines follow the kana reading.\n"
-               "hook_panel=%d\npitch_accent=%d\n"
-               "; Fix server (" SAFIR_FIX_HOST "), both off unless set to 1. fix_download: at game start,\n"
-               "; download the game's hook fix (signed; for hooks that broke after a game update).\n"
-               "; fix_report: when a game's hooks fail, send its title, version and hook status (with a\n"
-               "; few characters of game text) so a fix can be made. Nothing else is sent.\n"
-               "fix_download=%d\nfix_report=%d\n",
+               "hook_panel=%d\npitch_accent=%d\n",
             combo, width,
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "large" : "auto",
             s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
-            s_save_scans ? 1 : 0, s_instant ? 1 : 0, s_hook_on ? 1 : 0, s_hook_any_version ? 1 : 0,
-            s_hook_panel_cfg ? 1 : 0, s_pitch ? 1 : 0, s_fix_download ? 1 : 0, s_fix_report ? 1 : 0);
+            s_instant ? 1 : 0, s_hook_on ? 1 : 0, s_hook_any_version ? 1 : 0,
+            s_hook_panel_cfg ? 1 : 0, s_pitch ? 1 : 0);
     fprintf(f, "; Anki (AnkiConnect add-on on a PC; Settings > Anki PC finds it). In AnkiConnect's config\n"
                "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup previews a card.\n"
                "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\n",
@@ -1601,12 +1464,9 @@ static void load_scan_combo(void) {
             trim(key);
             trim(val);
             if (key == "scan_combo" && !val.empty()) combo = val;
-            if (key == "save_scans") s_save_scans = (val == "1" || val == "on" || val == "true");
             if (key == "instant_scan") s_instant = (val == "1" || val == "on" || val == "true");
             if (key == "text_hook") s_hook_on = !(val == "0" || val == "off" || val == "false");
             if (key == "text_hook_any_version") s_hook_any_version = (val == "1" || val == "on" || val == "true");
-            if (key == "fix_download") s_fix_download = (val == "1" || val == "on" || val == "true");
-            if (key == "fix_report") s_fix_report = (val == "1" || val == "on" || val == "true");
             if (key == "anki_host") snprintf(s_anki.host, sizeof(s_anki.host), "%s", val.c_str());
             if (key == "anki_deck" && !val.empty()) snprintf(s_anki.deck, sizeof(s_anki.deck), "%s", val.c_str());
             if (key == "anki_model" && !val.empty()) snprintf(s_anki.model, sizeof(s_anki.model), "%s", val.c_str());
@@ -2032,40 +1892,13 @@ static constexpr u64 kComboKeys[] = {
 };
 static char s_set_note[96] = "";
 
-/* cmd file "restart" (hook thread): nx-ovlloader loads safir.ovl again when this one exits,
- * so a new build runs without buttons or a reboot. Started hidden (no --skipCombo). */
+/* Local restart after installing a signed update. */
 static volatile bool s_restarting = false;
-static volatile bool s_unloading = false;
 static void restart_self(void) {
     s_restarting = true;
     envSetNextLoad("sdmc:/switch/.overlays/safir.ovl", "safir.ovl");
     tsl::impl::requestCloseFromThread();
 }
-static void cmd_show_self(void) { tsl::impl::requestShowFromThread(); }
-static void cmd_unload_self(void) {
-    s_unloading = true;
-    tsl::impl::requestCloseFromThread();
-}
-static int cmd_is_open(void) { return tsl::impl::isOverlayOpen() ? 1 : 0; }
-static void write_state_file(void);
-
-/* cmd file "reload": config.ini again, but what only a start can change stays as it is. */
-static void reload_config_live(void) {
-    const bool instant = s_instant, share = s_share_fb, share_cfg = s_share_fb_cfg, hook = s_hook_on,
-               spot = s_use_spotter;
-    const int width = s_forced_popup_width, model = s_ocr_model_pref;
-    load_scan_combo();
-    s_instant = instant;
-    s_share_fb = share;
-    s_share_fb_cfg = share_cfg;
-    s_hook_on = hook;
-    s_use_spotter = spot;
-    s_forced_popup_width = width;
-    s_ocr_model_pref = model;
-    text_hook_set_online(s_fix_download, s_fix_report);
-    evlog("config.ini read again (cmd file)");
-}
-
 enum SettingRow {
     SET_GAME,        /* this game's textbox: info */
     SET_AUTO_BOX,    /* find the textbox on this screen */
@@ -2078,11 +1911,8 @@ enum SettingRow {
     SET_PITCH,
     SET_DICTIONARIES,
     SET_APP_UPDATE,  /* download a newer safir.ovl */
-    SET_FIX_DOWNLOAD, /* fix server: download hook fixes */
-    SET_FIX_REPORT,   /* fix server: send hook reports */
     SET_OCR_MODEL,
     SET_TOUCH_SCAN,
-    SET_SAVE_SCANS,
     SET_ANKI,        /* the PC with AnkiConnect */
     SET_ANKI_DECK,   /* picked from Anki's own list */
     SET_ANKI_MODEL,
@@ -2187,14 +2017,6 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Pitch accent");
         snprintf(value, vcap, "%s", s_pitch ? "On" : "Off");
         break;
-    case SET_FIX_DOWNLOAD:
-        snprintf(label, lcap, "Download hook fixes (fix server)");
-        snprintf(value, vcap, "%s", s_fix_download ? "On" : "Off");
-        break;
-    case SET_FIX_REPORT:
-        snprintf(label, lcap, "Send hook reports (fix server)");
-        snprintf(value, vcap, "%s", s_fix_report ? "On" : "Off");
-        break;
     case SET_OCR_MODEL:
         snprintf(label, lcap, "OCR model (active: %s)", s_ocr_model_label);
         snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "Large" : "Auto");
@@ -2202,10 +2024,6 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_TOUCH_SCAN:
         snprintf(label, lcap, "Two-finger touch scans");
         snprintf(value, vcap, "%s", tsl::cfg::twoFingerLaunch ? "On" : "Off");
-        break;
-    case SET_SAVE_SCANS:
-        snprintf(label, lcap, "Keep screenshots (bug reports)");
-        snprintf(value, vcap, "%s", s_save_scans ? "On" : "Off");
         break;
     case SET_ANKI:
         snprintf(label, lcap, "Anki PC (A: find)");
@@ -2292,15 +2110,6 @@ static void setting_change(int row, int dir) {
         if (pf) fclose(pf);
         break;
     }
-    case SET_FIX_DOWNLOAD:
-    case SET_FIX_REPORT:
-        if (row == SET_FIX_DOWNLOAD) s_fix_download = !s_fix_download;
-        else s_fix_report = !s_fix_report;
-        text_hook_set_online(s_fix_download, s_fix_report);
-        snprintf(s_set_note, sizeof(s_set_note), "%s", row == SET_FIX_DOWNLOAD
-                     ? "Fixes for hooks that broke after a game update, signed. From the next game start."
-                     : "Sends title, version and hook status (a few characters of game text) to the fix server.");
-        break;
     case SET_OCR_MODEL:
         s_ocr_model_pref = (s_ocr_model_pref + 4 + step) % 4;
         snprintf(s_set_note, sizeof(s_set_note), "%s", s_ocr_model_pref == OCR_MODEL_LARGE ?
@@ -2317,7 +2126,6 @@ static void setting_change(int row, int dir) {
         }
         break;
     case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
-    case SET_SAVE_SCANS: s_save_scans = !s_save_scans; break;
     case SET_ANKI:
         if (dir == 0) {
             if (anki_start(ANKI_SCAN)) snprintf(s_set_note, sizeof(s_set_note), "Looking for Anki on the network...");
@@ -2399,7 +2207,7 @@ static bool s_hook_view = false; /* the scan words come from the hooked text */
 static SafirRect s_hv;           /* the hooked rows, screen pixels */
 static bool s_hook_panel = false; /* this view draws the hooked text in Safir's own panel */
 static SafirRect s_hp;            /* that panel, screen pixels (layer-wide) */
-static u32 s_hook_gen_logged = 0;
+
 static const char *kHookGeoPath = "sdmc:/config/safir/hook_layout.ini";
 static SafirHookGeo s_hook_geos[SAFIR_HOOK_GEO_MAX]; /* newest first */
 static bool s_hook_geo_unverified[SAFIR_HOOK_GEO_MAX];
@@ -2427,63 +2235,6 @@ static void hook_trust_clear(void) {
 
 static void *hook_alloc(size_t n) { return malloc(n); }
 static void hook_release(void *p) { free(p); }
-
-static void hook_log_status(void) {
-    if (!s_hook_started) return;
-    char b[384];
-    u32 gen = 0;
-    text_hook_status(b, sizeof(b), &gen);
-    if (gen == s_hook_gen_logged) return;
-    s_hook_gen_logged = gen;
-    evlog("%s", b);
-}
-
-static void write_state_file(void) {
-    FILE *f = fopen("sdmc:/switch/safir/state.txt", "w");
-    if (!f) return;
-    char hst[256] = "text hooks off";
-    if (s_hook_started) {
-        u32 gen = 0;
-        text_hook_status(hst, sizeof(hst), &gen);
-    }
-    const bool has_sel = s_sel >= 0 && s_sel < (int)s_scan_words.size();
-    const ScanWord *sw = has_sel ? &s_scan_words[s_sel] : nullptr;
-    fprintf(f,
-            "build=%s %s\n"
-            "title_id=%016llX\n"
-            "overlay_open=%d\n"
-            "layer_pos_vi=%u,%u\n"
-            "layer_pos=%d,%d\n"
-            "layer_size_vi=%u,%u\n"
-            "fb_size=%u,%u\n"
-            "hook_view=%d\n"
-            "hook_panel=%d\n"
-            "hook_panel_cfg=%d\n"
-            "scan_on_open_cfg=%d\n"
-            "popup=%d\n"
-            "settings=%d\n"
-            "scan_no=%u\n"
-            "sel=%d\n"
-            "word_count=%zu\n"
-            "last_scan_ms=%u\n"
-            "capture_diag=%s\n"
-            "free_heap=%zu\n"
-            "pill=%s\n"
-            "hook_status=%s\n"
-            "sel_word=%s\n"
-            "sel_box=%d,%d,%d,%d\n",
-            __DATE__, __TIME__, (unsigned long long)s_title_id, tsl::impl::isOverlayOpen() ? 1 : 0,
-            (unsigned)tsl::cfg::LayerPosX, (unsigned)tsl::cfg::LayerPosY, layer_x(), layer_y(),
-            (unsigned)tsl::cfg::LayerWidth, (unsigned)tsl::cfg::LayerHeight,
-            (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
-            s_hook_view ? 1 : 0, s_hook_panel ? 1 : 0, s_hook_panel_cfg ? 1 : 0,
-            s_scan_on_open_cfg ? 1 : 0, s_popup ? 1 : 0, s_settings ? 1 : 0,
-            (unsigned)s_scan_no, s_sel, s_scan_words.size(), (unsigned)s_last_scan_ms,
-            safir_capture_last_diag(), largest_free_block(), s_pill, hst,
-            sw ? sw->surface.c_str() : "",
-            sw ? (int)sw->x0 : 0, sw ? (int)sw->y0 : 0, sw ? (int)sw->x1 : 0, sw ? (int)sw->y1 : 0);
-    fclose(f);
-}
 
 static bool hook_geo_eq(const SafirHookGeo &a, const SafirHookGeo &b) {
     return a.x0 == b.x0 && a.y0 == b.y0 && a.pitch16 == b.pitch16 && a.line_h == b.line_h &&
@@ -2856,7 +2607,7 @@ static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work,
 
 static bool hook_try_direct_open(void) {
     if (!s_scan_on_show || !s_hook_started || s_suggest_after_scan) return false;
-    if (s_restarting || s_unloading || !tsl::impl::isOverlayOpen()) return false;
+    if (s_restarting || !tsl::impl::isOverlayOpen()) return false;
     // The dictionary loads lazily inside an OCR scan; the first hooked open must not need one.
     if (!s_dict_loaded) load_dictionary();
     if (!s_dict_loaded) return false;
@@ -2903,7 +2654,7 @@ static bool hook_try_direct_open(void) {
     TextHookMeta meta2 = {};
     (void)text_hook_snapshot_meta(nullptr, 0, &meta2);
     if (!meta2.attached || meta2.title != meta.title || meta2.session_gen != meta.session_gen ||
-        meta2.seq != meta.seq || s_restarting || s_unloading || !tsl::impl::isOverlayOpen() ||
+        meta2.seq != meta.seq || s_restarting || !tsl::impl::isOverlayOpen() ||
         !__atomic_load_n(&s_overlay_visible, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE) != s_hide_logged) {
         release_scan_state();
@@ -2940,32 +2691,8 @@ public:
         mutexUnlock(&s_engine_mx);
     }
 
-    /* cmd file "shot": the frame just drawn, as it is in memory, for tools/compose_shot.py.
-     * Header (16 B, little-endian): "SFB1", fb width, fb height, layer x, y, w, h (vi units,
-     * 1920x1080), then fb width * height * 2 bytes of block-linear RGBA4444. */
-    static void save_shot(void) {
-        const void *fb = tsl::gfx::Renderer::drawingFramebuffer();
-        if (!fb) return;
-        FILE *f = fopen("sdmc:/switch/safir/shot.fb", "wb");
-        if (!f) return;
-        const u16 hd[6] = { tsl::cfg::FramebufferWidth, tsl::cfg::FramebufferHeight, tsl::cfg::LayerPosX,
-                            tsl::cfg::LayerPosY, tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
-        fwrite("SFB1", 1, 4, f);
-        fwrite(hd, sizeof(hd), 1, f);
-        fwrite(fb, 2, (size_t)tsl::cfg::FramebufferWidth * tsl::cfg::FramebufferHeight, f);
-        fclose(f);
-        evlog("shot: framebuffer %ux%u at %u,%u saved", hd[0], hd[1], hd[2], hd[3]);
-    }
-
     void draw_locked(tsl::gfx::Renderer *r) {
         draw_frame(r);
-        /* Not while a scan is pending: then the layer is kept empty for the screenshot. */
-        static bool shot_pending = false;
-        if (text_hook_take_shot()) shot_pending = true;
-        if (shot_pending && s_capture_countdown == 0 && !s_scan_mid) {
-            shot_pending = false;
-            save_shot();
-        }
     }
 
     void draw_frame(tsl::gfx::Renderer *r) {
@@ -3143,7 +2870,7 @@ private:
     void draw_app_update(tsl::gfx::Renderer *r, int state, unsigned percent, bool busy) {
         const int W = tsl::cfg::FramebufferWidth;
         char source[96], message[96];
-        snprintf(source, sizeof(source), "Installed version %u", (unsigned)SAFIR_APP_VERSION);
+        snprintf(source, sizeof(source), "Safir v0.4 (build %u)", (unsigned)SAFIR_APP_VERSION);
         const char *note = "Check for a newer Safir?";
         if (state == DICT_CHECKING) note = "Checking for updates...";
         if (state == DICT_FETCHING) {
@@ -3683,22 +3410,6 @@ public:
     }
 
     void update_locked() {
-        if (!s_hook_started) text_hook_poll_cmd(restart_self, cmd_unload_self);
-        if (text_hook_take_reload()) reload_config_live();
-        if (text_hook_take_state()) write_state_file();
-        static u64 s_deferred_key = 0;
-        s_deferred_key |= text_hook_take_key();
-        if (!tsl::Overlay::get()->fadeAnimationPlaying()) {
-            if (text_hook_take_hide()) {
-                s_deferred_key = 0;
-                tsl::Overlay::get()->hide();
-                return;
-            }
-            if (s_deferred_key != 0 && ((s_deferred_key & HidNpadButton_B) || (s_capture_countdown == 0 && !s_scan_mid))) {
-                tsl::impl::injectKeyFromThread(s_deferred_key);
-                s_deferred_key = 0;
-            }
-        }
         if (s_scan_mid) { /* the "Scanning..." frame is on screen: decode, OCR, dictionary */
             run_scan_finish();
             after_scan();
@@ -3740,7 +3451,6 @@ public:
         if (!s_assets_probed) {
             load_assets_if_needed();
         }
-        hook_log_status();
         if (s_scan_on_show && !s_scan_on_open_cfg) {
             evlog("scan on show: off (scan_on_open=0)");
             s_scan_on_show = false;
@@ -3854,7 +3564,6 @@ public:
                 }
             }
         }
-        write_state_file();
         s_last_update_end = armGetSystemTick();
     }
 
@@ -4083,8 +3792,7 @@ public:
         } else if (s_hook_on) { /* the script engine's arena and the thread's stack, before the popup */
             s_hook_arena = malloc(SAFIR_JS_ARENA_BYTES);
             TextHookCfg hc = { s_hook_arena, SAFIR_JS_ARENA_BYTES, "sdmc:/switch/safir/hooks/", hook_alloc, hook_release,
-                               s_hook_any_version ? 1 : 0, s_fix_download ? 1 : 0, s_fix_report ? 1 : 0,
-                               restart_self, cmd_show_self, cmd_unload_self, cmd_is_open };
+                               s_hook_any_version ? 1 : 0 };
             if (s_hook_arena && text_hook_start(&hc) == 0) {
                 s_hook_started = true;
             } else {
@@ -4101,7 +3809,6 @@ public:
         }
         choose_popup_size();          /* then the widest popup layer that still fits */
         choose_shared_model();        /* share_popup_memory=1: the model that fits in it */
-        write_memory_log_head();
 
         safir_ledger_init();
 
@@ -4111,7 +3818,6 @@ public:
         evlog("%s", s_ocr_model_note);
         evlog("caps:sc at start: %s (rc=0x%x)", R_SUCCEEDED(caps_rc) ? "open" : "failed", (unsigned)caps_rc);
         evlog("text hooks %s", s_hook_started ? "started" : !s_hook_on ? "off (config)" : s_hook_low_mem ? "off: memory" : "off: could not start");
-        write_state_file();
     }
 
     virtual void exitServices() override {
@@ -4122,8 +3828,6 @@ public:
          * dictionary's FILE* was still open: libc's exit() then flushed that stream
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
-        if (s_restarting) evlog("cmd file: restart, safir.ovl loads again");
-        else if (s_unloading) evlog("cmd file: unload, exiting");
         text_hook_stop();             /* the game's instructions back, detached, joined */
         free(s_hook_arena);
         s_hook_arena = nullptr;
@@ -4149,7 +3853,7 @@ public:
     }
 
     virtual void onShow() override {
-        if (s_restarting || s_unloading) return; /* shown for one frame only, to exit */
+        if (s_restarting) return;
         ::requestForeground(true);
         __atomic_store_n(&s_overlay_visible, 1, __ATOMIC_RELEASE);
         s_pre_fg = true;            /* the instant-scan thread stands down */
