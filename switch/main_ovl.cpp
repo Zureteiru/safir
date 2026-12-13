@@ -29,6 +29,7 @@ extern "C" {
 #include "safir_pitch.h"
 #include "fix_net.h"
 #include "dict_update.h"
+#include "safir_version.h"
 #include "safir_js.h"
 #include "text_hook.h"
 #include <cstdio>
@@ -1645,6 +1646,16 @@ static const char *kTutorialDonePath = "sdmc:/config/safir/tutorial_done";
 static const int kTutorialPages = 4;
 static int s_tutorial_page = -1; /* -1 = off */
 static bool s_dictionary_menu = false;
+static bool s_update_app = false; /* s_dictionary_menu shows the software update instead */
+/* The update states belong to the job that ran last; the other menu shows idle. */
+static int update_menu_state(unsigned *percent) {
+    int state = dict_update_state(percent);
+    return update_job() == (s_update_app ? UPDATE_APP : UPDATE_DICT) ? state : DICT_IDLE;
+}
+static bool update_busy(void) {
+    int state = dict_update_state(nullptr);
+    return state == DICT_CHECKING || state == DICT_FETCHING;
+}
 
 static void load_tutorial_state(void) {
     FILE *f = fopen(kTutorialDonePath, "r");
@@ -2066,6 +2077,7 @@ enum SettingRow {
     SET_COMBO,
     SET_PITCH,
     SET_DICTIONARIES,
+    SET_APP_UPDATE,  /* download a newer safir.ovl */
     SET_FIX_DOWNLOAD, /* fix server: download hook fixes */
     SET_FIX_REPORT,   /* fix server: send hook reports */
     SET_OCR_MODEL,
@@ -2167,6 +2179,10 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Dictionaries");
         snprintf(value, vcap, "Download / update");
         break;
+    case SET_APP_UPDATE:
+        snprintf(label, lcap, "Safir software update");
+        snprintf(value, vcap, "v%u", (unsigned)SAFIR_APP_VERSION);
+        break;
     case SET_PITCH:
         snprintf(label, lcap, "Pitch accent");
         snprintf(value, vcap, "%s", s_pitch ? "On" : "Off");
@@ -2220,7 +2236,11 @@ static void setting_change(int row, int dir) {
     s_set_note[0] = '\0';
     switch (row) {
     case SET_DICTIONARIES:
-        if (!dir) s_dictionary_menu = true;
+    case SET_APP_UPDATE:
+        if (!dir) {
+            s_update_app = row == SET_APP_UPDATE;
+            s_dictionary_menu = true;
+        }
         return;
     case SET_AUTO_BOX:
         if (dir != 0) return;
@@ -3120,19 +3140,55 @@ private:
         r->drawString(" pick    change    back", false, kPad, std::min<s32>(H - 10, y + 16), kSmallFont, a(kDim));
     }
 
+    void draw_app_update(tsl::gfx::Renderer *r, int state, unsigned percent, bool busy) {
+        const int W = tsl::cfg::FramebufferWidth;
+        char source[96], message[96];
+        snprintf(source, sizeof(source), "Installed version %u", (unsigned)SAFIR_APP_VERSION);
+        const char *note = "Check for a newer Safir?";
+        if (state == DICT_CHECKING) note = "Checking for updates...";
+        if (state == DICT_FETCHING) {
+            snprintf(message, sizeof(message), "Downloading and verifying... %u%%", percent);
+            note = message;
+        }
+        if (state == DICT_FAILED) note = "Update failed. Check Wi-Fi and free space.";
+        if (state == DICT_CURRENT) note = "Safir is up to date.";
+        if (state == DICT_CANCELLED) note = "Cancelled. Safir is unchanged.";
+        if (state == DICT_READY) {
+            snprintf(message, sizeof(message), "Version %u verified. Restart Safir to use it.",
+                     (unsigned)app_update_latest());
+            note = message;
+        }
+        r->drawRect(0, 0, W, 232, a(kBg));
+        r->drawRect(0, 0, W, 3, a(kAccent));
+        r->drawString("Safir software update", false, kPad, 36, kHeadFont, a(kText));
+        r->drawString(source, false, kPad, 65, kBodyFont, a(kDim));
+        r->drawString("Signed releases from GitHub", false, kPad, 94, kBodyFont, a(kReading));
+        r->drawString("About 1 MB. The old version is kept as switch/safir/safir.ovl.bak.", false, kPad, 118,
+                      kSmallFont, a(kGloss));
+        r->drawString(note, false, kPad, 151, kBodyFont, a(kText));
+        if (busy) r->drawRect(kPad, 166, (W-2*kPad)*percent/100, 3, a(kAccent));
+        r->drawString(busy ? "B  Cancel" : state == DICT_READY ? "A  Restart Safir" :
+                      "A  Check / update      B  Back", false, kPad, 215, kBodyFont, a(kReading));
+    }
+
     void draw_dictionary_menu(tsl::gfx::Renderer *r) {
         const int W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
         if (!move_layer(r, (1280-W)/2, (720-H)/2)) return;
         unsigned percent = 0;
-        int state = dict_update_state(&percent);
+        int state = update_menu_state(&percent);
         static int s_logged_state = DICT_IDLE;
         if (state != s_logged_state) {
             s_logged_state = state;
-            if (state == DICT_FAILED) evlog("dictionary update failed: %s", dict_update_error());
+            const char *what = s_update_app ? "software" : "dictionary";
+            if (state == DICT_FAILED) evlog("%s update failed: %s", what, dict_update_error());
             else if (state == DICT_CURRENT || state == DICT_READY || state == DICT_CANCELLED)
-                evlog("dictionary update: state %d", state);
+                evlog("%s update: state %d (latest %u)", what, state, (unsigned)app_update_latest());
         }
         bool busy = state == DICT_CHECKING || state == DICT_FETCHING;
+        if (s_update_app) {
+            draw_app_update(r, state, percent, busy);
+            return;
+        }
         char source[96], message[96];
         if (dict_update_version()) snprintf(source, sizeof(source), "Installed version %u", dict_update_version());
         else snprintf(source, sizeof(source), "%s", file_exists(dict_update_path(false)) ?
@@ -3825,14 +3881,16 @@ public:
         }
 
         if (s_dictionary_menu) {
-            int state = dict_update_state(nullptr);
+            int state = update_menu_state(nullptr);
             if (state == DICT_CHECKING || state == DICT_FETCHING) {
                 if (keysDown & HidNpadButton_B) dict_update_cancel();
             } else if (state == DICT_READY) {
                 if (keysDown & HidNpadButton_A) restart_self();
             } else if (keysDown & HidNpadButton_B) s_dictionary_menu = false;
-            else if (keysDown & HidNpadButton_A) dict_update_start();
-            else if ((keysDown & HidNpadButton_Y) && dict_update_version() && dict_use_bundled()) restart_self();
+            else if (update_busy()) { /* the other update is still running */ }
+            else if (keysDown & HidNpadButton_A) s_update_app ? app_update_start() : dict_update_start();
+            else if (!s_update_app && (keysDown & HidNpadButton_Y) && dict_update_version() && dict_use_bundled())
+                restart_self();
             return true;
         }
         if (s_tutorial_page >= 0) {
@@ -4049,6 +4107,7 @@ public:
 
         refresh_game_region();
         evlog("overlay loaded (build " __DATE__ " " __TIME__ "); scan combo %s", s_scan_combo_name);
+        evlog("%s", app_update_tag());
         evlog("%s", s_ocr_model_note);
         evlog("caps:sc at start: %s (rc=0x%x)", R_SUCCEEDED(caps_rc) ? "open" : "failed", (unsigned)caps_rc);
         evlog("text hooks %s", s_hook_started ? "started" : !s_hook_on ? "off (config)" : s_hook_low_mem ? "off: memory" : "off: could not start");

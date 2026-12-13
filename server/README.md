@@ -47,3 +47,11 @@ Japanese text.
 2. Run `python tools/check_dictionary_order.py previous.bin dist/dict.bin`, the fast gate and the pitch tests. Investigate changes in existing lookup candidates before publication.
 3. Run `node tools/dictionary_release.js YYYYMMDDNN` with an increasing ten-digit version. The signing key stays on the maintainer's PC.
 4. Publish the four files from `dist/dictionaries-YYYYMMDDNN` in a separate GitHub release tagged `dictionaries-YYYYMMDDNN` with `--latest=false`. Advance the tag in `server/src/index.js` and deploy the Worker. Clients fetch the current manifest on request. Upstream changes require a new pack.
+
+## Publishing software updates
+
+`GET /v1/app/manifest.bin` mirrors `safir-manifest.bin` from the latest GitHub release; `GET /v1/app/<version>/safir.ovl` mirrors `safir.ovl` from the `app-<version>` release. Settings → Safir software update installs a newer signed overlay, keeps the old one as `switch/safir/safir.ovl.bak` and restarts.
+
+1. Raise `SAFIR_APP_VERSION` in `include/safir_version.h` (YYYYMMDDNN, always increasing). Run the fast gate and `build_switch.ps1`.
+2. Run `node tools/app_release.js YYYYMMDDNN`. It checks that `dist/safir.ovl` carries that version.
+3. Publish `dist/app-YYYYMMDDNN/safir.ovl` and `safir-manifest.bin` in a GitHub release tagged `app-YYYYMMDDNN`, marked latest. Dictionary releases stay `--latest=false`. No Worker change is needed.

@@ -57,11 +57,26 @@ async function dictionary(file) {
   }});
 }
 
+// Software updates. The manifest comes from the latest GitHub release (short cache, so a new
+// release reaches consoles within a minute); the overlay itself from its fixed app-<version> tag.
+// The console checks the signed manifest and the overlay's SHA-256.
+async function app(version) {
+  const base = 'https://github.com/Zureteiru/safir/releases/';
+  const src = version ? base + 'download/app-' + version + '/safir.ovl' : base + 'latest/download/safir-manifest.bin';
+  const result = await fetch(src, { redirect: 'follow', cf: {cacheEverything: true, cacheTtl: version ? 3600 : 60} });
+  if (result.status !== 200) return text('update unavailable\n', 503);
+  return new Response(result.body, { headers: {
+    'content-type': 'application/octet-stream', 'cache-control': 'no-store, no-transform',
+  }});
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const asset = /^\/v1\/dictionaries\/(manifest\.bin|dict\.bin|pitch\.bin|credits\.txt)$/.exec(url.pathname);
     if (request.method === 'GET' && asset) return dictionary(asset[1]);
+    const update = /^\/v1\/app\/(?:manifest\.bin|(20\d{8})\/safir\.ovl)$/.exec(url.pathname);
+    if (request.method === 'GET' && update) return app(update[1]);
     const fix = /^\/v1\/fix\/([0-9A-Fa-f]{16})$/.exec(url.pathname);
     if (request.method === 'GET' && fix) return getFix(env, fix[1].toUpperCase());
     if (request.method === 'POST' && url.pathname === '/v1/report') return postReport(request, env);
