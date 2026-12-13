@@ -28,6 +28,9 @@ static Thread worker;
 static bool started;
 static int state, cancel;
 static unsigned progress;
+static char why[96];
+#define FAIL(...) snprintf(why, sizeof(why), __VA_ARGS__)
+const char *dict_update_error(void) { return why; }
 static char paths[2][80] = {BASE "dict.bin", BASE "pitch.bin"};
 static void status(int value) { __atomic_store_n(&state, value, __ATOMIC_RELEASE); }
 static bool stopped(void) { return __atomic_load_n(&cancel, __ATOMIC_ACQUIRE) != 0; }
@@ -73,14 +76,31 @@ static int open_request(const char *name) {
     struct addrinfo hints = {0}, *ai = NULL;
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai) || !ai) return -1;
+    /* libnx opens sfdnsres through sm on every lookup, and libtesla closed its sm session after
+     * initServices(): without this each lookup fails with EAI_SYSTEM / EFAULT. The first lookup
+     * after the network opens can also fail (fix_net.c retries too). */
+    Result smrc = smInitialize();
+    if (R_FAILED(smrc)) { FAIL("sm: %04u-%04u", 2000u + R_MODULE(smrc), R_DESCRIPTION(smrc)); return -1; }
+    int gai = -1;
+    for (int tries = 0; tries < 3 && !stopped(); ++tries) {
+        if (tries) svcSleepThread(700000000ULL);
+        if (ai) { freeaddrinfo(ai); ai = NULL; }
+        if (!(gai = getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai)) && ai) break;
+    }
+    int lookup_errno = errno;
+    smExit();
+    if (gai || !ai) {
+        FAIL("%s: name lookup failed (%d, errno %d, rc %08x)", name, gai, lookup_errno, (unsigned)socketGetLastResult());
+        if (ai) freeaddrinfo(ai);
+        return -1;
+    }
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s >= 0) {
         struct timeval timeout = {8, 0};
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        if (connect(s, ai->ai_addr, ai->ai_addrlen)) { close(s); s = -1; }
-    }
+        if (connect(s, ai->ai_addr, ai->ai_addrlen)) { FAIL("%s: connect errno %d", name, errno); close(s); s = -1; }
+    } else FAIL("%s: socket errno %d", name, errno);
     freeaddrinfo(ai);
     if (s < 0) return -1;
     char request[256];
@@ -88,7 +108,7 @@ static int open_request(const char *name) {
                        "\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: Safir\r\n\r\n", name);
     for (int pos = 0; pos < len;) {
         int sent = send(s, request + pos, len - pos, 0);
-        if (sent <= 0) { close(s); return -1; }
+        if (sent <= 0) { FAIL("%s: send errno %d", name, errno); close(s); return -1; }
         pos += sent;
     }
     return s;
@@ -111,7 +131,10 @@ static bool transfer(int id, Manifest *m, FILE *out, uint32_t done, uint32_t tot
         buf[used] = 0;
         char *body = strstr(buf, "\r\n\r\n");
         if (!body) continue;
-        if (strncmp(buf, "HTTP/1.1 200 ", 13) && strncmp(buf, "HTTP/1.0 200 ", 13)) break;
+        if (strncmp(buf, "HTTP/1.1 200 ", 13) && strncmp(buf, "HTTP/1.0 200 ", 13)) {
+            FAIL("%s: %.24s", names[id], buf);
+            break;
+        }
         body += 4;
         size_t received = 0, bytes = used - (size_t)(body-buf);
         while (!stopped() && bytes <= target-received) {
@@ -126,7 +149,8 @@ static bool transfer(int id, Manifest *m, FILE *out, uint32_t done, uint32_t tot
                     uint8_t digest[32];
                     sha256ContextGetHash(&sha, digest);
                     ok = !memcmp(digest, m->files[id].hash, sizeof(digest));
-                } else ok = valid(m);
+                    if (!ok) FAIL("%s: SHA-256 mismatch", names[id]);
+                } else if (!(ok = valid(m))) FAIL("manifest: bad signature or format");
                 break;
             }
             n = recv(s, buf, sizeof(buf), 0);
@@ -136,12 +160,14 @@ static bool transfer(int id, Manifest *m, FILE *out, uint32_t done, uint32_t tot
         }
         break;
     }
+    if (!ok && !why[0]) FAIL("%s: stopped (errno %d)", names[id], errno);
     close(s);
     return ok;
 }
 static int install(void) {
     Manifest m;
-    if (!transfer(3, &m, NULL, 0, 0) || m.version < version) return DICT_FAILED;
+    if (!transfer(3, &m, NULL, 0, 0)) return DICT_FAILED;
+    if (m.version < version) { FAIL("server version %u older than %u", m.version, version); return DICT_FAILED; }
     if (m.version == version && slot >= 0) return DICT_CURRENT;
     if (m.version > version) {
         int dest = latest == 0 ? 1 : 0;
@@ -157,7 +183,7 @@ static int install(void) {
             if (stopped()) return DICT_CANCELLED;
             snprintf(path, sizeof(path), "%s%s", dirs[dest], names[i]);
             FILE *f = fopen(path, "wb");
-            if (!f) return DICT_FAILED;
+            if (!f) { FAIL("%s: open errno %d", path, errno); return DICT_FAILED; }
             bool ok = transfer(i, &m, f, done, total);
             if (fclose(f) || !ok) { remove(path); return DICT_FAILED; }
             done += m.files[i].size;
@@ -178,7 +204,7 @@ static void run(void *arg) {
     if (!safir_net_open_small(diagnostic, sizeof(diagnostic))) {
         result = install();
         safir_net_close();
-    }
+    } else FAIL("network: %s", diagnostic);
     status(stopped() && result != DICT_READY ? DICT_CANCELLED : result);
 }
 int dict_update_state(unsigned *percent) {
@@ -193,8 +219,10 @@ void dict_update_start(void) {
     dict_update_join();
     __atomic_store_n(&cancel, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&progress, 0, __ATOMIC_RELEASE);
+    why[0] = 0;
     status(DICT_CHECKING);
-    if (R_FAILED(threadCreate(&worker, run, NULL, NULL, 48*1024, 0x32, -2))) { status(DICT_FAILED); return; }
-    if (R_FAILED(threadStart(&worker))) { threadClose(&worker); status(DICT_FAILED); return; }
+    Result rc = threadCreate(&worker, run, NULL, NULL, 48*1024, 0x32, -2);
+    if (R_FAILED(rc)) { FAIL("thread: %04u-%04u", 2000u + R_MODULE(rc), R_DESCRIPTION(rc)); status(DICT_FAILED); return; }
+    if (R_FAILED(rc = threadStart(&worker))) { FAIL("thread start: %04u-%04u", 2000u + R_MODULE(rc), R_DESCRIPTION(rc)); threadClose(&worker); status(DICT_FAILED); return; }
     started = true;
 }

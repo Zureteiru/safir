@@ -12,6 +12,7 @@ void dict_update_start(void);
 int dict_update_state(unsigned *percent);
 void dict_update_cancel(void);
 void dict_update_join(void);
+const char *dict_update_error(void);
 bool dict_use_bundled(void);
 #ifdef __cplusplus
 }

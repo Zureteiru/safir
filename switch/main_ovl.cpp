@@ -3119,6 +3119,13 @@ private:
         if (!move_layer(r, (1280-W)/2, (720-H)/2)) return;
         unsigned percent = 0;
         int state = dict_update_state(&percent);
+        static int s_logged_state = DICT_IDLE;
+        if (state != s_logged_state) {
+            s_logged_state = state;
+            if (state == DICT_FAILED) evlog("dictionary update failed: %s", dict_update_error());
+            else if (state == DICT_CURRENT || state == DICT_READY || state == DICT_CANCELLED)
+                evlog("dictionary update: state %d", state);
+        }
         bool busy = state == DICT_CHECKING || state == DICT_FETCHING;
         char source[96], message[96];
         if (dict_update_version()) snprintf(source, sizeof(source), "Installed version %u", dict_update_version());
