@@ -28,6 +28,7 @@ extern "C" {
 #include "safir_hook_layout.h"
 #include "safir_pitch.h"
 #include "fix_net.h"
+#include "dict_update.h"
 #include "safir_js.h"
 #include "text_hook.h"
 #include <cstdio>
@@ -326,6 +327,15 @@ static void load_dictionary(void) {
     char first_bad[160] = "";
 
     int order = 0;
+    if (dict_update_version()) {
+        const char *why = nullptr;
+        best_entries = probe_dict_header(dict_update_path(false), &why, &best_flags);
+        if (best_entries > 0) {
+            snprintf(best_path, sizeof(best_path), "%s", dict_update_path(false));
+            best_score = 10000;
+            ++valid;
+        }
+    }
     for (size_t d = 0; d < ARRAY_LEN(s_asset_dirs); ++d) {
         for (size_t n = 0; n < ARRAY_LEN(s_dict_names); ++n, ++order) {
             char path[96];
@@ -1634,6 +1644,7 @@ static void load_scan_combo(void) {
 static const char *kTutorialDonePath = "sdmc:/config/safir/tutorial_done";
 static const int kTutorialPages = 4;
 static int s_tutorial_page = -1; /* -1 = off */
+static bool s_dictionary_menu = false;
 
 static void load_tutorial_state(void) {
     FILE *f = fopen(kTutorialDonePath, "r");
@@ -1927,7 +1938,8 @@ static std::vector<std::string> wrap_measured(tsl::gfx::Renderer *r, const std::
 struct PopupLayout {
     int word = -2, entry = -2, width = 0;
     std::vector<std::string> gloss;
-    char pitch[32] = {};
+    char pitch[64] = {};
+    int accent = 0, accents = 0;
     bool has_rule = false;
 };
 static PopupLayout s_layout;
@@ -2053,6 +2065,7 @@ enum SettingRow {
     SET_HOOK_PANEL,
     SET_COMBO,
     SET_PITCH,
+    SET_DICTIONARIES,
     SET_FIX_DOWNLOAD, /* fix server: download hook fixes */
     SET_FIX_REPORT,   /* fix server: send hook reports */
     SET_OCR_MODEL,
@@ -2150,6 +2163,10 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Scan buttons");
         snprintf(value, vcap, "%s", s_scan_combo_name);
         break;
+    case SET_DICTIONARIES:
+        snprintf(label, lcap, "Dictionaries");
+        snprintf(value, vcap, "Download / update");
+        break;
     case SET_PITCH:
         snprintf(label, lcap, "Pitch accent");
         snprintf(value, vcap, "%s", s_pitch ? "On" : "Off");
@@ -2202,6 +2219,9 @@ static void setting_change(int row, int dir) {
     const int step = dir == 0 ? 1 : dir;
     s_set_note[0] = '\0';
     switch (row) {
+    case SET_DICTIONARIES:
+        if (!dir) s_dictionary_menu = true;
+        return;
     case SET_AUTO_BOX:
         if (dir != 0) return;
         if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
@@ -2246,7 +2266,7 @@ static void setting_change(int row, int dir) {
     case SET_PITCH: {
         s_pitch = !s_pitch;
         s_layout.word = -2;
-        FILE *pf = s_pitch ? fopen("sdmc:/switch/safir/pitch.bin", "rb") : nullptr;
+        FILE *pf = s_pitch ? fopen(dict_update_path(true), "rb") : nullptr;
         snprintf(s_set_note, sizeof(s_set_note), "%s", !s_pitch ? "Pitch hidden." : pf ?
                  "Line above = high, below = low. A final step marks a drop." : "Missing switch/safir/pitch.bin");
         if (pf) fclose(pf);
@@ -2932,7 +2952,9 @@ public:
             return;
         }
 
-        if (s_tutorial_page >= 0) {
+        if (s_dictionary_menu) {
+            draw_dictionary_menu(r);
+        } else if (s_tutorial_page >= 0) {
             draw_tutorial(r);
         } else if (s_edit) {
             draw_editor(r);
@@ -2958,6 +2980,7 @@ public:
                          s32 initialY) override {
         (void)prevX; (void)prevY; (void)initialX; (void)initialY;
         if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings || s_card_preview) return true;
+        if (s_dictionary_menu) return true;
         if (s_tutorial_page >= 0) { /* tap: next page */
             if (++s_tutorial_page >= kTutorialPages) finish_tutorial();
             return true;
@@ -3089,6 +3112,40 @@ private:
             y += 24;
         }
         r->drawString(" pick    change    back", false, kPad, std::min<s32>(H - 10, y + 16), kSmallFont, a(kDim));
+    }
+
+    void draw_dictionary_menu(tsl::gfx::Renderer *r) {
+        const int W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+        if (!move_layer(r, (1280-W)/2, (720-H)/2)) return;
+        unsigned percent = 0;
+        int state = dict_update_state(&percent);
+        bool busy = state == DICT_CHECKING || state == DICT_FETCHING;
+        char source[96], message[96];
+        if (dict_update_version()) snprintf(source, sizeof(source), "Installed version %u", dict_update_version());
+        else snprintf(source, sizeof(source), "%s", file_exists(dict_update_path(false)) ?
+                      "Using the dictionary on your SD card" : "No dictionary installed in switch/safir");
+        const char *note = "Download the latest Safir dictionary pack?";
+        if (state == DICT_CHECKING) note = "Checking for updates...";
+        if (state == DICT_FETCHING) {
+            snprintf(message, sizeof(message), "Downloading and verifying... %u%%", percent);
+            note = message;
+        }
+        if (state == DICT_FAILED) note = "Update failed. Check Wi-Fi and free space.";
+        if (state == DICT_CURRENT) note = "Your dictionaries are up to date.";
+        if (state == DICT_CANCELLED) note = "Cancelled. Your dictionary is unchanged.";
+        if (state == DICT_READY) note = "Verified. Restart Safir to use the new files.";
+        r->drawRect(0, 0, W, 232, a(kBg));
+        r->drawRect(0, 0, W, 3, a(kAccent));
+        r->drawString("Dictionaries", false, kPad, 36, kHeadFont, a(kText));
+        r->drawString(source, false, kPad, 65, kBodyFont, a(kDim));
+        r->drawString("Jitendex   /   Jiten ranks   /   Pitch accents", false, kPad, 94, kBodyFont, a(kReading));
+        r->drawString("About 32 MB. The original files stay on your SD card.", false, kPad, 118, kSmallFont, a(kGloss));
+        r->drawString(note, false, kPad, 151, kBodyFont, a(kText));
+        if (busy) r->drawRect(kPad, 166, (W-2*kPad)*percent/100, 3, a(kAccent));
+        else if (dict_update_version() && state != DICT_READY)
+            r->drawString("Y  Use original SD files and restart", false, kPad, 180, kSmallFont, a(kDim));
+        r->drawString(busy ? "B  Cancel" : state == DICT_READY ? "A  Restart Safir" :
+                      "A  Download / update      B  Continue offline", false, kPad, 215, kBodyFont, a(kReading));
     }
 
     /* First-start tutorial page, centred on the screen. */
@@ -3311,10 +3368,13 @@ private:
             s_layout.entry = s_entry;
             s_layout.width = W;
             s_layout.pitch[0] = 0;
+            s_layout.accent = s_layout.accents = 0;
             if (s_pitch && e) {
-                FILE *pf = fopen("sdmc:/switch/safir/pitch.bin", "rb");
+                FILE *pf = fopen(dict_update_path(true), "rb");
                 if (pf) {
                     safir_pitch_lookup(pf, e->headword.c_str(), e->reading.c_str(), s_layout.pitch, sizeof(s_layout.pitch));
+                    s_layout.accents = safir_pitch_filter(e->reading.empty() ? e->headword.c_str() : e->reading.c_str(),
+                                                         s_layout.pitch);
                     fclose(pf);
                 }
             }
@@ -3378,7 +3438,9 @@ private:
     /* Leave space between runs for the vertical stroke. Never draw a partial contour. */
     bool draw_pitch(tsl::gfx::Renderer *r, const char *kana, s32 x, s32 cy, float font, int room) {
         SafirPitchContour contour{};
-        if (!safir_pitch_contour(kana, s_layout.pitch, &contour)) return false;
+        const char *position = s_layout.pitch;
+        for (int i = 0; i < s_layout.accent; ++i) position = strchr(position, ',') + 1;
+        if (!safir_pitch_contour(kana, position, &contour)) return false;
         const int width = text_w(r, kana, font) + 4 * contour.count;
         if (width > room) return false;
         const auto ink = a(kAccent);
@@ -3394,7 +3456,7 @@ private:
             int advance = (int)r->drawString(run, false, x + 2, cy, font, text).first + 4;
             r->drawRect(x, high ? top : bottom, advance, 2, ink);
             x += advance;
-            if (i + 1 < contour.count || contour.final_drop)
+            if (i + 1 < contour.count || contour.final_drop || contour.final_rise)
                 r->drawRect(x - 2, top, 2, bottom - top + 2, ink);
             start = end;
             high = !high;
@@ -3416,7 +3478,13 @@ private:
         snprintf(idx, sizeof(idx), "%d/%zu", e ? s_entry + 1 : 0, s_entries.size());
         const int right = x + W - kPad - text_w(r, idx, kSmallFont);
         r->drawString(idx, false, right, cy - 8, kSmallFont, a(kDim));
-        const int avail = right - x - kPad - 12;
+        int avail = right - x - kPad - 12;
+        if (s_layout.accents > 1) {
+            char hint[32];
+            snprintf(hint, sizeof(hint), "R3 pitch %d/%d", s_layout.accent + 1, s_layout.accents);
+            avail -= text_w(r, hint, kSmallFont) + 8;
+            r->drawString(hint, false, x + kPad + avail + 8, cy - 8, kSmallFont, a(kReading));
+        }
         const bool reading = e && !e->reading.empty() && e->reading != head;
         const auto title = fit_text(r, head, kHeadFont, reading ? avail * 3 / 5 : avail);
         if (reading || !draw_pitch(r, head, x + kPad, cy, kHeadFont, avail))
@@ -3574,6 +3642,7 @@ public:
                 set_pill("%s", m);
             }
         }
+        if (s_dictionary_menu) return;
         /* Reopen detection that does not depend on how the overlay was closed. While it is
          * hidden, libtesla's main thread sleeps in eventWait, so update() stops running; a
          * gap of more than 0.5 s between two updates means it was closed and opened again.
@@ -3742,6 +3811,17 @@ public:
             return true;
         }
 
+        if (s_dictionary_menu) {
+            int state = dict_update_state(nullptr);
+            if (state == DICT_CHECKING || state == DICT_FETCHING) {
+                if (keysDown & HidNpadButton_B) dict_update_cancel();
+            } else if (state == DICT_READY) {
+                if (keysDown & HidNpadButton_A) restart_self();
+            } else if (keysDown & HidNpadButton_B) s_dictionary_menu = false;
+            else if (keysDown & HidNpadButton_A) dict_update_start();
+            else if ((keysDown & HidNpadButton_Y) && dict_update_version() && dict_use_bundled()) restart_self();
+            return true;
+        }
         if (s_tutorial_page >= 0) {
             if (keysDown & HidNpadButton_B) { finish_tutorial(); return true; } /* skip */
             if (keysDown & (HidNpadButton_A | HidNpadButton_AnyRight)) {
@@ -3856,6 +3936,10 @@ public:
             else s_popup = !s_popup;
             return true;
         }
+        if ((keysDown & HidNpadButton_StickR) && s_popup && s_layout.accents > 1) {
+            s_layout.accent = (s_layout.accent + 1) % s_layout.accents;
+            return true;
+        }
         if (keysDown & HidNpadButton_R) { if (s_popup) step_entry(+1); return true; }
         if (keysDown & HidNpadButton_L) { if (s_popup) step_entry(-1); return true; }
         if (keysDown & HidNpadButton_AnyRight && !(keysDown & HidNpadButton_StickRRight)) { select_word(s_sel < 0 ? 0 : s_sel + 1); return true; }
@@ -3898,6 +3982,8 @@ public:
         fsdevMountSdmc();
         load_scan_combo();
         load_tutorial_state();
+        dict_update_init();
+        s_dictionary_menu = !dict_update_version() && (s_tutorial_page >= 0 || !file_exists(dict_update_path(false)));
         /* Long-lived buffers before the framebuffers, so they never split the heap later.
          * Glyph cache storage, fixed for the overlay's life: 1024 slots + 160 KB of bitmaps
          * (three font sizes x a few hundred characters on screen at once). */
@@ -3957,6 +4043,8 @@ public:
     }
 
     virtual void exitServices() override {
+        dict_update_cancel();
+        dict_update_join();
         /* Order matters. The 2168-0002 crash in ovlloader (Data Abort at 0x30 inside
          * _lseek_r <- _fclose_r <- exit) came from unmounting sdmc while the
          * dictionary's FILE* was still open: libc's exit() then flushed that stream

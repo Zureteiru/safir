@@ -33,6 +33,8 @@ if ($LASTEXITCODE) { throw "Pitch index build failed" }
 Sync-File .cache\models\VOCR6.2_L_w8_2l.vocr "$pkg\switch\safir\VOCR6.2_L_w8_2l.vocr"
 Sync-File dist\pitch.bin "$pkg\switch\safir\pitch.bin"
 Sync-File tools\pitch-license.txt "$pkg\switch\safir\pitch-license.txt"
+Sync-File dist\unidic-license.txt "$pkg\switch\safir\unidic-license.txt"
+Sync-File tools\dictionary-license.txt "$pkg\switch\safir\dictionary-license.txt"
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"
@@ -68,7 +70,7 @@ save_scans=0
 text_hook=1
 ; Show hooked dialogue directly in Safir's own textbox.
 hook_panel=0
-; Display pitch downstep numbers next to the reading.
+; Show pitch contours. Click the right stick to cycle alternate accents.
 pitch_accent=0
 
 "@

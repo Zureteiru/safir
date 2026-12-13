@@ -12,7 +12,7 @@ function Show-Errors {
         Where-Object { $_.Line.Length -lt 400 } | Select-Object -First 25 | ForEach-Object { "  " + $_.Line.Trim() }
 }
 
-# Models and JMdict are not in git: fetch them (pinned SHA-256) into .cache\ when missing.
+# Fetch models, Jitendex and frequency ranks into .cache\ when missing.
 python tools/fetch_assets.py
 if ($LASTEXITCODE -ne 0) { Write-Host "== BUILD: FAIL (fetching assets)" -ForegroundColor Red; exit 1 }
 

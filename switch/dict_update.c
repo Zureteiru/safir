@@ -1,0 +1,200 @@
+/* Two download slots. Never write into the slot used by the running overlay.
+ * The signed manifest is written last, after all three files have verified. */
+#include "dict_update.h"
+#include "anki_net.h"
+#include "fix_net.h"
+#include "safir_fix.h"
+#include "safir_fix_pubkey.h"
+#include <switch.h>
+#include <errno.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define BASE "sdmc:/switch/safir/"
+#define BUNDLED BASE "use-bundled"
+static const char *const dirs[] = {BASE "dict-a/", BASE "dict-b/"};
+static const char *const names[] = {"dict.bin", "pitch.bin", "credits.txt", "manifest.bin"};
+typedef struct { uint32_t size; uint8_t hash[32]; } Asset;
+typedef struct { uint8_t sig[64], magic[4]; uint32_t version; Asset files[3]; } Manifest;
+_Static_assert(sizeof(Manifest) == 180, "manifest wire format");
+static int slot = -1, latest = -1;
+static uint32_t version;
+static Thread worker;
+static bool started;
+static int state, cancel;
+static unsigned progress;
+static char paths[2][80] = {BASE "dict.bin", BASE "pitch.bin"};
+static void status(int value) { __atomic_store_n(&state, value, __ATOMIC_RELEASE); }
+static bool stopped(void) { return __atomic_load_n(&cancel, __ATOMIC_ACQUIRE) != 0; }
+static bool valid(const Manifest *m) {
+    if (memcmp(m->magic, "SD01", 4) || !m->version) return false;
+    for (int i = 0; i < 3; ++i)
+        if (!m->files[i].size || m->files[i].size > 64*1024*1024) return false;
+    return safir_ed25519_verify(m->sig, (const uint8_t *)m + 64, sizeof(*m)-64, kSafirFixPubKey);
+}
+static uint32_t installed(int id) {
+    char path[80];
+    snprintf(path, sizeof(path), "%smanifest.bin", dirs[id]);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    Manifest m;
+    bool ok = fread(&m, 1, sizeof(m), f) == sizeof(m) && fgetc(f) == EOF;
+    fclose(f);
+    if (!ok || !valid(&m)) return 0;
+    for (int i = 0; i < 3; ++i) {
+        struct stat st;
+        snprintf(path, sizeof(path), "%s%s", dirs[id], names[i]);
+        if (stat(path, &st) || st.st_size != m.files[i].size) return 0;
+    }
+    return m.version;
+}
+void dict_update_init(void) {
+    uint32_t a = installed(0), b = installed(1);
+    latest = a || b ? (a >= b ? 0 : 1) : -1;
+    version = a >= b ? a : b;
+    slot = access(BUNDLED, F_OK) == 0 ? -1 : latest;
+    for (int i = 0; i < 2; ++i)
+        snprintf(paths[i], sizeof(paths[i]), "%s%s", slot < 0 ? BASE : dirs[slot], names[i]);
+}
+const char *dict_update_path(bool pitch) { return paths[pitch ? 1 : 0]; }
+uint32_t dict_update_version(void) { return slot < 0 ? 0 : version; }
+bool dict_use_bundled(void) {
+    if (access(BASE "dict.bin", F_OK)) return false;
+    FILE *f = fopen(BUNDLED, "wb");
+    return f && fclose(f) == 0;
+}
+
+static int open_request(const char *name) {
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai) || !ai) return -1;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s >= 0) {
+        struct timeval timeout = {8, 0};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        if (connect(s, ai->ai_addr, ai->ai_addrlen)) { close(s); s = -1; }
+    }
+    freeaddrinfo(ai);
+    if (s < 0) return -1;
+    char request[256];
+    int len = snprintf(request, sizeof(request), "GET /v1/dictionaries/%s HTTP/1.0\r\nHost: " SAFIR_FIX_HOST
+                       "\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: Safir\r\n\r\n", name);
+    for (int pos = 0; pos < len;) {
+        int sent = send(s, request + pos, len - pos, 0);
+        if (sent <= 0) { close(s); return -1; }
+        pos += sent;
+    }
+    return s;
+}
+
+/* HTTP/1.0 requests identity bodies. Read exactly the authenticated size. */
+static bool transfer(int id, Manifest *m, FILE *out, uint32_t done, uint32_t total) {
+    int s = open_request(names[id]);
+    if (s < 0) return false;
+    char buf[8192];
+    size_t used = 0;
+    bool ok = false;
+    Sha256Context sha;
+    sha256ContextCreate(&sha);
+    size_t target = out ? m->files[id].size : sizeof(*m);
+    while (!stopped() && used < sizeof(buf)-1) {
+        ssize_t n = recv(s, buf + used, sizeof(buf)-1-used, 0);
+        if (n <= 0) break;
+        used += n;
+        buf[used] = 0;
+        char *body = strstr(buf, "\r\n\r\n");
+        if (!body) continue;
+        if (strncmp(buf, "HTTP/1.1 200 ", 13) && strncmp(buf, "HTTP/1.0 200 ", 13)) break;
+        body += 4;
+        size_t received = 0, bytes = used - (size_t)(body-buf);
+        while (!stopped() && bytes <= target-received) {
+            if (out) {
+                if (fwrite(body, 1, bytes, out) != bytes) break;
+                sha256ContextUpdate(&sha, body, bytes);
+            } else memcpy((uint8_t *)m + received, body, bytes);
+            received += bytes;
+            if (out) __atomic_store_n(&progress, (unsigned)((done+received)*100ULL/total), __ATOMIC_RELEASE);
+            if (received == target) {
+                if (out) {
+                    uint8_t digest[32];
+                    sha256ContextGetHash(&sha, digest);
+                    ok = !memcmp(digest, m->files[id].hash, sizeof(digest));
+                } else ok = valid(m);
+                break;
+            }
+            n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            body = buf;
+            bytes = n;
+        }
+        break;
+    }
+    close(s);
+    return ok;
+}
+static int install(void) {
+    Manifest m;
+    if (!transfer(3, &m, NULL, 0, 0) || m.version < version) return DICT_FAILED;
+    if (m.version == version && slot >= 0) return DICT_CURRENT;
+    if (m.version > version) {
+        int dest = latest == 0 ? 1 : 0;
+        mkdir("sdmc:/switch", 0777);
+        mkdir(BASE, 0777);
+        mkdir(dirs[dest], 0777);
+        char path[80], marker[80];
+        snprintf(marker, sizeof(marker), "%smanifest.bin", dirs[dest]);
+        if (remove(marker) && errno != ENOENT) return DICT_FAILED;
+        uint32_t done = 0, total = m.files[0].size + m.files[1].size + m.files[2].size;
+        status(DICT_FETCHING);
+        for (int i = 0; i < 3; ++i) {
+            if (stopped()) return DICT_CANCELLED;
+            snprintf(path, sizeof(path), "%s%s", dirs[dest], names[i]);
+            FILE *f = fopen(path, "wb");
+            if (!f) return DICT_FAILED;
+            bool ok = transfer(i, &m, f, done, total);
+            if (fclose(f) || !ok) { remove(path); return DICT_FAILED; }
+            done += m.files[i].size;
+        }
+        if (stopped()) return DICT_CANCELLED;
+        FILE *f = fopen(marker, "wb");
+        if (!f) return DICT_FAILED;
+        bool ok = fwrite(&m, 1, sizeof(m), f) == sizeof(m);
+        if (fclose(f) || !ok) { remove(marker); return DICT_FAILED; }
+    }
+    if (remove(BUNDLED) && errno != ENOENT) return DICT_FAILED;
+    return DICT_READY;
+}
+static void run(void *arg) {
+    (void)arg;
+    char diagnostic[96];
+    int result = DICT_FAILED;
+    if (!safir_net_open_small(diagnostic, sizeof(diagnostic))) {
+        result = install();
+        safir_net_close();
+    }
+    status(stopped() && result != DICT_READY ? DICT_CANCELLED : result);
+}
+int dict_update_state(unsigned *percent) {
+    if (percent) *percent = __atomic_load_n(&progress, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+}
+void dict_update_cancel(void) { __atomic_store_n(&cancel, 1, __ATOMIC_RELEASE); }
+void dict_update_join(void) {
+    if (started) { threadWaitForExit(&worker); threadClose(&worker); started = false; }
+}
+void dict_update_start(void) {
+    dict_update_join();
+    __atomic_store_n(&cancel, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&progress, 0, __ATOMIC_RELEASE);
+    status(DICT_CHECKING);
+    if (R_FAILED(threadCreate(&worker, run, NULL, NULL, 48*1024, 0x32, -2))) { status(DICT_FAILED); return; }
+    if (R_FAILED(threadStart(&worker))) { threadClose(&worker); status(DICT_FAILED); return; }
+    started = true;
+}

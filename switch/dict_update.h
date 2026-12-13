@@ -1,0 +1,18 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+enum { DICT_IDLE, DICT_CHECKING, DICT_FETCHING, DICT_CURRENT, DICT_READY, DICT_FAILED, DICT_CANCELLED };
+void dict_update_init(void);
+const char *dict_update_path(bool pitch);
+uint32_t dict_update_version(void);
+void dict_update_start(void);
+int dict_update_state(unsigned *percent);
+void dict_update_cancel(void);
+void dict_update_join(void);
+bool dict_use_bundled(void);
+#ifdef __cplusplus
+}
+#endif

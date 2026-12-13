@@ -198,6 +198,7 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
         switch/games_ini.c
         switch/anki_net.c
         switch/fix_net.c
+        switch/dict_update.c
         switch/text_hook.c
         switch/mock_libnx.c
     )

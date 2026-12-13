@@ -5,6 +5,14 @@
 
 int main() {
     SafirPitchContour c{};
+    assert(safir_pitch_contour("ア・カペラ", "2", &c) && c.end[0] == 6 && c.count == 3);
+    char choices_to_filter[] = "4,0,3,HL";
+    assert(safir_pitch_filter("すま", choices_to_filter) == 2 && !strcmp(choices_to_filter, "0,HL"));
+    assert(safir_pitch_contour("できる", "LHL,2", &c) && c.count == 3 && !c.final_drop);
+    assert(safir_pitch_contour("きょう", "HHL", &c) && c.count == 1 && c.final_drop);
+    assert(safir_pitch_contour("は", "LH", &c) && c.final_rise);
+    assert(!safir_pitch_contour("できる", "LH", &c));
+    assert(!safir_pitch_contour("できる", "H2", &c));
     assert(safir_pitch_contour("できる", "2", &c) && !c.first_high && !c.final_drop &&
            c.count == 3 && c.end[0] == 3 && c.end[1] == 6 && c.end[2] == 9);
     assert(safir_pitch_contour("きょう", "1", &c) && c.first_high && c.count == 2 && c.end[0] == 6);
@@ -18,9 +26,9 @@ int main() {
     FILE *index = fopen("dist/pitch.bin", "rb");
     FILE *source = fopen(".cache/accents.txt", "rb");
     assert(index && source);
-    char example[32];
-    assert(safir_pitch_lookup(index, "出来る", "できる", example, sizeof(example)) && !strcmp(example, "2"));
-    char row[1024], pitch[32];
+    char example[64];
+    assert(safir_pitch_lookup(index, "出来る", "できる", example, sizeof(example)));
+    char row[1024], pitch[64];
     unsigned count = 0;
     while (fgets(row, sizeof(row), source)) {
         char *reading = strchr(row, '\t');

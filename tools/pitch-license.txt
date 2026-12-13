@@ -4,3 +4,7 @@ The data is indexed by spelling and reading. Alternate downstep positions
 are merged and part-of-speech labels omitted.
 Licensed under Creative Commons Attribution-ShareAlike 4.0 International.
 https://creativecommons.org/licenses/by-sa/4.0/
+
+Additional matching accents from UniDic-CWJ 3.1.0, The UniDic Consortium.
+https://clrd.ninjal.ac.jp/unidic/en/back_number_en.html
+See unidic-license.txt for the BSD terms and disclaimer.

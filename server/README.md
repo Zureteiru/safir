@@ -4,6 +4,7 @@ A Cloudflare Worker with one KV namespace, at `http://safir-fixes.yarak.workers.
 
 | Request | Answer |
 |---|---|
+| `GET /v1/dictionaries/{manifest.bin,dict.bin,pitch.bin,credits.txt}` | Signed dictionary pack mirrored from a fixed GitHub release |
 | `GET /v1/fix/<title id>` | the title's signed fix file, or 404 |
 | `POST /v1/report` | stores a debug report (text, at most 4 KB, 90 days, at most 300 a day: the free plan has 1000 KV writes a day) |
 
@@ -39,3 +40,10 @@ in `sdmc:/config/safir/fixes/<title id>.fix` and checked again each time it is u
 are looked up in `hooks/local/`, then the fix, then `hooks/`. A report is sent when a game's
 script loads no working hooks, or (after the game closes) when its hooks hit but give no
 Japanese text.
+
+## Publishing dictionary updates
+
+1. Refresh the pinned Jitendex release, checksum and credits. Build with no personal pitch ZIPs. Keep the previous dictionary for comparison.
+2. Run `python tools/check_dictionary_order.py previous.bin dist/dict.bin`, the fast gate and the pitch tests. Investigate changes in existing lookup candidates before publication.
+3. Run `node tools/dictionary_release.js YYYYMMDDNN` with an increasing ten-digit version. The signing key stays on the maintainer's PC.
+4. Publish the four files from `dist/dictionaries-YYYYMMDDNN` in a separate GitHub release tagged `dictionaries-YYYYMMDDNN` with `--latest=false`. Advance the tag in `server/src/index.js` and deploy the Worker. Clients fetch the current manifest on request. Upstream changes require a new pack.

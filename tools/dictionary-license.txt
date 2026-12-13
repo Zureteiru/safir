@@ -1,0 +1,12 @@
+Safir dictionary data, CC BY-SA 4.0
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Jitendex for Yomitan (2026-11-23) by Stephen Kraus
+https://jitendex.org/pages/legal.html
+Based on JMdict, copyright Electronic Dictionary Research and Development Group.
+https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project
+Frequency ranks from Jiten, https://jiten.moe (CC BY-SA 4.0).
+
+Safir extracts senses, usage notes, grammar codes, readings and aliases,
+ranks entries and compresses them into an offline index. Example sentences,
+illustrations, furigana layout, audio and web links are omitted.

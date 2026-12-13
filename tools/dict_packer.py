@@ -110,6 +110,9 @@ class TermEntry:
         self.kana_rank = min(kana_rank, 65535)
         self.reading = reading.strip() if reading else term.strip()
         self.glossary = glossary.strip()
+        self.sequence = -1
+        self.aliases = []
+        self.index_term = self.index_reading = True
         self.pos_mask = pos_mask
         self.pitch_mask = pitch_mask
         self.freq_rank = min(freq_rank, 65535)
@@ -166,6 +169,33 @@ def flatten_glossary(defs) -> str:
             if piece and piece not in parts:
                 parts.append(piece)
     return "; ".join(parts)
+
+
+def jitendex_senses(defs):
+    """Read Jitendex semantic nodes. Exclude examples, links and form tables."""
+    senses, codes = [], []
+    def visit(node, sense=None):
+        if isinstance(node, list):
+            for child in node:
+                visit(child, sense)
+        elif isinstance(node, dict):
+            data = node.get("data", {})
+            kind = data.get("content")
+            if kind == "part-of-speech-info":
+                codes.append(data.get("code", ""))
+            elif kind == "sense":
+                parts = []
+                visit(node.get("content"), parts)
+                if parts:
+                    senses.append("; ".join(parts))
+            elif sense is not None and kind in ("glossary", "info-gloss-content", "sense-note-content"):
+                text = flatten_glossary(node["content"])
+                if text:
+                    sense.append(text)
+            elif kind in (None, "sense-group", "sense-groups", "extra-info", "info-gloss", "sense-note"):
+                visit(node.get("content"), sense)
+    visit(defs)
+    return senses, " ".join(codes)
 
 
 def jmdict_priority(term_tags: str) -> int:
@@ -245,6 +275,8 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
 
     with zipfile.ZipFile(zip_path, 'r') as z:
         namelist = z.namelist()
+        jitendex = "index.json" in namelist and json.loads(z.read("index.json"))["title"].startswith("Jitendex")
+        redirects = []
 
         # Check metadata banks
         for name in namelist:
@@ -295,8 +327,15 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
                         if "forms" in tag_list:
                             continue
                         sense_no = int(tag_list[0]) if tag_list and tag_list[0].isdigit() else 0
-                        glossary = flatten_glossary(item[5])
-                        if not glossary:
+                        if jitendex:
+                            if seq < 0:
+                                redirects.append((term, -seq))
+                                continue
+                            senses, codes = jitendex_senses(item[5])
+                            def_tags += " " + codes
+                        else:
+                            senses = [flatten_glossary(item[5])]
+                        if not senses or not senses[0]:
                             continue
                         key = (term, reading, seq if seq >= 0 else len(order))
                         g = groups.get(key)
@@ -304,12 +343,12 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
                             g = {"senses": [], "pos": 0, "score": score}
                             groups[key] = g
                             order.append(key)
-                        g["senses"].append((sense_no, glossary))
+                        g["senses"].extend((sense_no + i, gl) for i, gl in enumerate(senses))
                         g["pos"] |= parse_pos_tags(def_tags + " " + rules)
                         g["score"] = max(g["score"], score)
                         g["prio"] = min(g.get("prio", 99), jmdict_priority(str(item[7]) if len(item) > 7 else ""))
                 except Exception as e:
-                    print(f"Warning parsing term bank {name}: {e}", file=sys.stderr)
+                    raise ValueError(f"Cannot parse term bank {name}") from e
 
         # Rank: a frequency bank wins when present; otherwise the dictionary's own score
         # (higher = more important) becomes a rank, 1 = best. Ranks stay below 32768 so the
@@ -319,7 +358,10 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
         by_score = sorted(order, key=lambda k: (-groups[k]["score"], groups[k].get("prio", 99)))
         score_rank = {k: min(1 + i // 8, 32767) for i, k in enumerate(by_score)}
         max_score_rank = max(score_rank.values(), default=1)
-        for key in order:
+        primary = {}
+        # Preserve Jitendex priority when Jiten assigns homographs the same rank.
+        ordered = by_score if jitendex else order
+        for key in ordered:
             term, reading, _ = key
             g = groups[key]
             senses = sorted(g["senses"], key=lambda t: t[0])
@@ -337,6 +379,16 @@ def load_yomitan_zip(zip_path: str, freqs: Dict[Tuple[str, str], int] = None) ->
                 freq_rank = score_rank[key]
             kana_rank = KANA_FREQS.get((term, reading), 0)
             entries.append(TermEntry(term, reading, glossary, g["pos"], pitch_mask, freq_rank, kana_rank))
+            entries[-1].sequence = key[2]
+        for key in by_score:
+            primary.setdefault(key[2], key)
+        if redirects:
+            targets = dict(zip(ordered, entries))
+            for alias, seq in redirects:
+                if seq in primary:
+                    entry = targets[primary[seq]]
+                    if alias not in (entry.term, entry.reading) and alias not in entry.aliases:
+                        entry.aliases.append(alias)
 
     return entries
 
@@ -378,6 +430,32 @@ def load_json_fixture(json_path: str) -> List[TermEntry]:
 
     return entries
 
+def preserve_lookup(baseline, fresh):
+    """Update senses in place. Existing query keys keep every candidate in order."""
+    original = {s for e in baseline for s in (e.term, e.reading)}
+    identity = lambda e: (e.sequence, e.term, e.reading)
+    by_key = {identity(e): e for e in fresh}
+    updated = 0
+    for old in baseline:
+        new = by_key.pop(identity(old), None)
+        if new:
+            old.glossary = new.glossary
+            old.aliases = [s for s in new.aliases if s not in original]
+            updated += 1
+    if not updated:
+        raise ValueError("No matching dictionary sequences")
+    result = list(baseline)
+    for new in by_key.values():
+        new.index_term = new.term not in original
+        new.index_reading = new.reading not in original
+        new.aliases = [s for s in new.aliases if s not in original]
+        if new.index_term or new.index_reading or new.aliases:
+            result.append(new)
+    print(f"Preserved {len(original):,} lookup keys; refreshed {updated:,} definitions; "
+          f"added {len(result)-len(baseline):,} entries")
+    return result
+
+
 def pack_dictionary(entries: List[TermEntry], output_path: str, compression_type: int = 1):
     print(f"[PACKER] Compiling {len(entries)} dictionary entries into '{output_path}'...")
 
@@ -394,6 +472,8 @@ def pack_dictionary(entries: List[TermEntry], output_path: str, compression_type
         rd_bytes = e.reading.encode('utf-8') + b'\0'
         gl_bytes = e.glossary.encode('utf-8') + b'\0'
         record = hw_bytes + rd_bytes + gl_bytes
+        if len(record) > BLOCK_SIZE:
+            raise ValueError(f"Entry exceeds glossary block: {e.term}")
 
         if len(current_chunk) + len(record) > BLOCK_SIZE and len(current_chunk) > 0:
             # Flush current chunk
@@ -420,9 +500,13 @@ def pack_dictionary(entries: List[TermEntry], output_path: str, compression_type
     for i, e in enumerate(entries):
         block_id, offset, gloss_len = entry_locations[i]
         key_term = e.term.encode('utf-8')
-        index_items.append((key_term, block_id, offset, gloss_len, e.pos_mask, e.pitch_mask, e.freq_rank))
+        if e.index_term:
+            index_items.append((key_term, block_id, offset, gloss_len, e.pos_mask, e.pitch_mask, e.freq_rank))
+        for alias in e.aliases:
+            index_items.append((alias.encode("utf-8"), block_id, offset, gloss_len, e.pos_mask, e.pitch_mask,
+                                max(FREQ_RANK_LIMIT, e.freq_rank)))
 
-        if e.reading and e.reading != e.term:
+        if e.index_reading and e.reading and e.reading != e.term:
             key_reading = e.reading.encode('utf-8')
             # A key that only matches the READING (擦る under する) ranks behind every entry
             # whose written form is the key (する "to do"), as Yomitan prefers for kana text.
@@ -578,6 +662,8 @@ def main():
     parser.add_argument("inputs", nargs="+", help="Input Yomitan .zip dictionaries or test JSON fixture files")
     parser.add_argument("-o", "--output", default="safir_dict.bin", help="Output binary file path (default: safir_dict.bin)")
     parser.add_argument("--uncompressed", action="store_true", help="Store glossary blocks uncompressed")
+    parser.add_argument("--pitch-keys", help="Export dictionary spellings and readings for pitch matching")
+    parser.add_argument("--baseline", help="Retain this dictionary's lookup order and grammar")
 
     args = parser.parse_args()
 
@@ -605,8 +691,14 @@ def main():
         print("ERROR: No dictionary entries found in input files!", file=sys.stderr)
         sys.exit(1)
 
+    if args.baseline:
+        all_entries = preserve_lookup(load_yomitan_zip(args.baseline, freqs), all_entries)
     comp_type = 0 if args.uncompressed else 1
     pack_dictionary(all_entries, args.output, comp_type)
+    if args.pitch_keys:
+        with open(args.pitch_keys, "w", encoding="utf-8") as f:
+            for entry in all_entries:
+                print(entry.sequence, entry.term, entry.reading, entry.freq_rank, sep="\t", file=f)
 
 if __name__ == "__main__":
     main()

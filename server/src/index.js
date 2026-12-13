@@ -45,9 +45,23 @@ async function postReport(request, env) {
   return text('ok\n');
 }
 
+// Only mirror the fixed dictionary assets. The console verifies the signed
+// manifest and every hash. Never forward caller headers or arbitrary URLs.
+async function dictionary(file) {
+  const tag = 'dictionaries-2026121301';
+  const src = 'https://github.com/Zureteiru/safir/releases/download/' + tag + '/' + file;
+  const result = await fetch(src, { redirect: 'follow', cf: {cacheEverything: true, cacheTtl: 3600} });
+  if (result.status !== 200) return text('dictionary unavailable\n', 503);
+  return new Response(result.body, { headers: {
+    'content-type': 'application/octet-stream', 'cache-control': 'no-store, no-transform',
+  }});
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const asset = /^\/v1\/dictionaries\/(manifest\.bin|dict\.bin|pitch\.bin|credits\.txt)$/.exec(url.pathname);
+    if (request.method === 'GET' && asset) return dictionary(asset[1]);
     const fix = /^\/v1\/fix\/([0-9A-Fa-f]{16})$/.exec(url.pathname);
     if (request.method === 'GET' && fix) return getFix(env, fix[1].toUpperCase());
     if (request.method === 'POST' && url.pathname === '/v1/report') return postReport(request, env);
