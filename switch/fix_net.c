@@ -32,7 +32,14 @@ static int http(const char *request, size_t req_len, char *buf, size_t cap, char
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai) != 0 || !ai) {
+    int gai = getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai);
+    if (gai != 0 || !ai) { /* once more: the first lookup after a game start can fail while the network wakes */
+        if (ai) freeaddrinfo(ai);
+        ai = NULL;
+        svcSleepThread(500000000ULL);
+        gai = getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai);
+    }
+    if (gai != 0 || !ai) {
         snprintf(note, note_cap, "fix server: name lookup failed");
         return -1;
     }

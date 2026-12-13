@@ -17,6 +17,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "fix_net.h"
@@ -38,9 +39,11 @@ typedef struct {
     bool started;
     volatile bool quit;
 
-    Mutex mx; /* guards text, text_title, status, status_gen */
+    Mutex mx; /* guards text, text_title, attached, session_gen, status, status_gen */
     SafirHookText text;
     u64 text_title;
+    u32 session_gen;
+    bool attached;
     char status[320];
     u32 status_gen;
 
@@ -59,7 +62,14 @@ typedef struct {
     char last_sent[2][25];     /* the start of the last two texts the scripts sent */
     volatile bool rehook;      /* cmd file: detach and attach again (new scripts, relocs.txt) */
     volatile bool reload;      /* cmd file: the UI reads config.ini again (text_hook_take_reload) */
+    volatile bool shot;        /* cmd file: the UI saves its framebuffer (text_hook_take_shot) */
+    volatile bool state;       /* cmd file: write state.txt (text_hook_take_state) */
+    volatile bool hide;        /* cmd file: hide the overlay (text_hook_take_hide) */
+    volatile uint64_t key_mask;/* cmd file: pending HidNpadButton_* mask (text_hook_take_key) */
     u64 next_cmd;              /* when to look for the cmd file again */
+    u64 awake_until, next_report;
+    Result idle_rc;
+    unsigned idle_reports;
 
     /* Fix server (fix_net.h), both opt-in and changeable while running (Settings). */
     volatile bool fix_download, fix_report;
@@ -76,6 +86,27 @@ static TextHookState g;
 
 static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; }
 
+/* sdmc:/switch/safir/hooks.log: every status change, also while the overlay is hidden (the UI's
+ * events.log only sees what it shows). Only this thread writes it, so it needs no lock. The
+ * last load's lines become hooks.prev.log; at 300 lines the file starts again. */
+static void hook_log(const char *line) {
+    static unsigned lines = 0;
+    static bool started = false;
+    static u64 t0 = 0;
+    if (!started) {
+        remove("sdmc:/switch/safir/hooks.prev.log");
+        rename("sdmc:/switch/safir/hooks.log", "sdmc:/switch/safir/hooks.prev.log");
+        t0 = now_ms();
+    }
+    FILE *f = fopen("sdmc:/switch/safir/hooks.log", (!started || lines >= 300) ? "w" : "a");
+    if (!f) return;
+    if (lines >= 300) lines = 0;
+    started = true;
+    fprintf(f, "%8llu ms  %s\n", (unsigned long long)(now_ms() - t0), line);
+    fclose(f);
+    lines++;
+}
+
 static void set_status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void set_status(const char *fmt, ...) {
     char b[sizeof(g.status)];
@@ -84,11 +115,13 @@ static void set_status(const char *fmt, ...) {
     vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
     mutexLock(&g.mx);
-    if (strcmp(b, g.status) != 0) {
+    const bool changed = strcmp(b, g.status) != 0;
+    if (changed) {
         memcpy(g.status, b, sizeof(b));
         g.status_gen++;
     }
     mutexUnlock(&g.mx);
+    if (changed) hook_log(b);
 }
 
 /* ---- the debugged process ---- */
@@ -247,7 +280,10 @@ static bool game_version(u64 title, char *out, size_t cap) {
     return ok;
 }
 
-static bool script_for(u64 title, char *out, size_t cap) {
+/* index.txt: "<title id> <script>[ arena=<KB>]"; arena= marks a script that needs more script
+ * memory than SAFIR_JS_ARENA_BYTES (tools/js/build_hook_scripts.js). *arena_kb: 0 when not set. */
+static bool script_for(u64 title, char *out, size_t cap, unsigned *arena_kb) {
+    *arena_kb = 0;
     { /* the fix's own script name first */
         SafirFixIter it;
         SafirFixEntry e;
@@ -265,10 +301,12 @@ static bool script_for(u64 title, char *out, size_t cap) {
     bool found = false;
     while (!found && fgets(line, sizeof(line), f)) {
         if (line[0] == '#' || strncmp(line, want, 16) != 0 || line[16] != ' ') continue;
-        size_t n = strcspn(line + 17, "\r\n");
+        size_t n = strcspn(line + 17, " \r\n");
         if (n == 0 || n >= cap) continue;
         memcpy(out, line + 17, n);
         out[n] = 0;
+        const char *a = strstr(line + 17 + n, " arena=");
+        if (a) *arena_kb = (unsigned)strtoul(a + 7, NULL, 10);
         found = true;
     }
     fclose(f);
@@ -487,6 +525,12 @@ static bool drain_events(void) {
 }
 
 static void detach(const char *why) {
+    mutexLock(&g.mx);
+    g.attached = false;
+    g.session_gen++;
+    g.text_title = 0;
+    safir_hook_text_reset(&g.text);
+    mutexUnlock(&g.mx);
     if (g.dbg != INVALID_HANDLE) {
         /* Threads stepping over an instruction finish their step first; then every original
          * instruction goes back while the game is stopped. */
@@ -519,8 +563,14 @@ static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver, bool *h
     char script[200];
     *had_script = false;
     const bool have_ver = ver[0] != 0;
-    if (!script_for(title, script, sizeof(script))) {
+    unsigned arena_kb = 0;
+    if (!script_for(title, script, sizeof(script), &arena_kb)) {
         set_status("No text hooks for %s", tid);
+        return false;
+    }
+    if (arena_kb * 1024u > g.cfg.arena_bytes) {
+        set_status("Text hooks: this game's script needs %u KB of script memory (%u KB here)", arena_kb,
+                   (unsigned)(g.cfg.arena_bytes / 1024));
         return false;
     }
     *had_script = true;
@@ -621,6 +671,12 @@ static bool attach_inner(u64 pid, u64 title, const char *tid, char *ver, bool *h
     g.title = title;
     g.hit_title = title;
     g.js_errors = 0;
+    mutexLock(&g.mx);
+    g.attached = true;
+    g.session_gen++;
+    g.text_title = title;
+    safir_hook_text_reset(&g.text);
+    mutexUnlock(&g.mx);
     set_status("Text hooks on: %u of %u (%s%s%s); code %s; insn %08x%s%s", armed, g.js.nhooks,
                have_ver ? ver : "version ?", other_ver ? ", script's own version" : from[0] ? ", moved from " : "",
                other_ver ? "" : from, layout, (unsigned)insn0, g.fix_note[0] ? "; " : "", g.fix_note);
@@ -679,23 +735,132 @@ static bool attach(u64 pid, u64 title) {
     return ok;
 }
 
-/* sdmc:/switch/safir/cmd, written over FTP while the game runs: "rehook", "reload", "restart".
- * Looked for once a second; removed before it is acted on, so it is never acted on twice. */
+/* sdmc:/switch/safir/cmd, written over FTP while the game runs:
+ * "rehook", "reload", "restart", "unload", "show", "hide", "shot", "state", "key <NAME>".
+ * Looked for every 300 ms; removed before it is acted on, so it is never acted on twice. */
 #define CMD_PATH "sdmc:/switch/safir/cmd"
-static void check_cmd(void) {
+static uint64_t parse_cmd_key(const char *s) {
+    static const struct { const char *name; uint64_t mask; } keys[] = {
+        { "A", HidNpadButton_A }, { "B", HidNpadButton_B }, { "X", HidNpadButton_X }, { "Y", HidNpadButton_Y },
+        { "L", HidNpadButton_L }, { "R", HidNpadButton_R }, { "ZL", HidNpadButton_ZL }, { "ZR", HidNpadButton_ZR },
+        { "LEFT", HidNpadButton_Left }, { "RIGHT", HidNpadButton_Right },
+        { "UP", HidNpadButton_Up }, { "DOWN", HidNpadButton_Down },
+        { "PLUS", HidNpadButton_Plus }, { "MINUS", HidNpadButton_Minus },
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        if (strcmp(s, keys[i].name) == 0) return keys[i].mask;
+    }
+    return 0;
+}
+
+/* Test-only, renewed by an explicit command. No persistent settings or held
+ * service handles. Like NOLED, report activity through idle:sys every 30s. */
+static void report_activity(u64 t) {
+    if (t >= g.awake_until || t < g.next_report) return;
+    g.next_report = t + 30000;
+    Service idle = {0};
+    /* Tesla closes its SM session after initServices. */
+    g.idle_rc = smInitialize();
+    if (R_FAILED(g.idle_rc)) return;
+    g.idle_rc = smGetService(&idle, "idle:sys");
+    smExit();
+    if (R_SUCCEEDED(g.idle_rc)) {
+        g.idle_rc = serviceDispatch(&idle, 5);
+        serviceClose(&idle);
+        if (R_SUCCEEDED(g.idle_rc)) g.idle_reports++;
+    }
+}
+
+static void write_hook_state_file(void) {
+    FILE *f = fopen("sdmc:/switch/safir/hook_state.txt", "w");
+    if (!f) return;
+    const u64 now = now_ms();
+    const unsigned remaining = g.awake_until > now ? (unsigned)((g.awake_until - now + 999) / 1000) : 0;
+    if (!g.started) {
+        fprintf(f, "open=1\ntitle_id=0000000000000000\nawake_seconds=%u\nidle_reports=%u\nidle_rc=0x%x\nstatus=text hooks off\n",
+                remaining, g.idle_reports, (unsigned)g.idle_rc);
+        fclose(f);
+        return;
+    }
+    char st[sizeof(g.status)];
+    mutexLock(&g.mx);
+    snprintf(st, sizeof(st), "%s", g.status);
+    const u64 tid = g.text_title ? g.text_title : g.title;
+    const u32 seq = g.text.seq;
+    mutexUnlock(&g.mx);
+    SetSysSleepSettings sleep_cfg = {0};
+    Result sleep_rc = setsysGetSleepSettings(&sleep_cfg);
+    static const int handheld_min[] = {1, 3, 5, 10, 30, -1};
+    static const int docked_min[] = {60, 120, 180, 360, 720, -1};
+    fprintf(f, "open=%d\nawake_seconds=%u\nidle_reports=%u\nidle_rc=0x%x\n",
+            (g.cfg.is_open && g.cfg.is_open()) ? 1 : 0, remaining, g.idle_reports, (unsigned)g.idle_rc);
+    fprintf(f, "title_id=%016llX\nver=%s\nhits=%u\nsent=%u\nkept=%u\nerrors=%u\nseq=%u\nstatus=%s\n",
+            (unsigned long long)tid, g.ver, g.hits, g.sent, g.kept,
+            g.js_errors, (unsigned)seq, st);
+    if (R_SUCCEEDED(sleep_rc) && (unsigned)sleep_cfg.handheld_sleep_plan < 6 &&
+        (unsigned)sleep_cfg.console_sleep_plan < 6)
+        fprintf(f, "handheld_sleep_minutes=%d\ndocked_sleep_minutes=%d\n",
+                handheld_min[sleep_cfg.handheld_sleep_plan], docked_min[sleep_cfg.console_sleep_plan]);
+    else
+        fprintf(f, "sleep_query_error=0x%x\n", (unsigned)sleep_rc);
+    fclose(f);
+}
+
+static void check_cmd(void (*on_restart)(void), void (*on_unload)(void)) {
     const u64 t = now_ms();
     if (t < g.next_cmd) return;
-    g.next_cmd = t + 1000;
+    g.next_cmd = t + 300;
+    report_activity(t);
     FILE *f = fopen(CMD_PATH, "rb");
     if (!f) return;
-    char b[64];
+    char b[128];
     const size_t n = fread(b, 1, sizeof(b) - 1, f);
     fclose(f);
     remove(CMD_PATH);
     b[n] = 0;
-    if (strstr(b, "rehook")) g.rehook = true;
-    if (strstr(b, "reload")) g.reload = true;
-    if (strstr(b, "restart") && g.cfg.on_restart) g.cfg.on_restart(); /* new safir.ovl */
+    bool will_open = g.cfg.is_open ? (g.cfg.is_open() != 0) : true;
+    char *cur = b;
+    while (*cur) {
+        while (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n' || *cur == ';') cur++;
+        if (!*cur) break;
+        char *end = cur;
+        while (*end && *end != '\r' && *end != '\n' && *end != ';') end++;
+        char saved = *end;
+        *end = 0;
+        while (end > cur && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (strcmp(cur, "rehook") == 0) g.rehook = true;
+        else if (strcmp(cur, "keepawake") == 0) {
+            g.awake_until = t + 600000;
+            g.next_report = t;
+            report_activity(t);
+        } else if (strcmp(cur, "allowidle") == 0) g.awake_until = 0;
+        else if (strcmp(cur, "reload") == 0) g.reload = true;
+        else if (strcmp(cur, "shot") == 0) g.shot = true;
+        else if (strcmp(cur, "state") == 0) {
+            g.state = true;
+            write_hook_state_file();
+        } else if (strcmp(cur, "show") == 0) {
+            will_open = true;
+            if (g.cfg.on_show) g.cfg.on_show();
+        } else if (strcmp(cur, "hide") == 0) {
+            if (will_open) g.hide = true;
+        } else if (strncmp(cur, "key ", 4) == 0) {
+            const char *arg = cur + 4;
+            while (*arg == ' ' || *arg == '\t') arg++;
+            const uint64_t km = parse_cmd_key(arg);
+            if (km && will_open) g.key_mask |= km;
+        } else if (strcmp(cur, "unload") == 0) {
+            void (*fn)(void) = on_unload ? on_unload : g.cfg.on_unload;
+            if (fn) fn();
+        } else if (strcmp(cur, "restart") == 0 && on_restart) {
+            on_restart();
+        }
+        cur = saved ? end + 1 : end;
+    }
+}
+
+void text_hook_poll_cmd(void (*on_restart)(void), void (*on_unload)(void)) {
+    if (!g.started) check_cmd(on_restart, on_unload); /* else the hook thread reads the cmd file */
 }
 
 static void hook_thread(void *arg) {
@@ -703,7 +868,7 @@ static void hook_thread(void *arg) {
     g.dbg = INVALID_HANDLE;
     u64 next_check = 0, last_tick = 0;
     while (!g.quit) {
-        check_cmd();
+        check_cmd(g.cfg.on_restart, g.cfg.on_unload);
         if (g.rehook) { /* cmd file: new scripts or relocs.txt, read them again */
             g.rehook = false;
             if (g.dbg != INVALID_HANDLE) detach("Text hooks: rehook");
@@ -784,10 +949,34 @@ void text_hook_rehook(void) {
     if (g.started) g.rehook = true; /* the hook thread detaches and attaches itself */
 }
 
+int text_hook_take_shot(void) {
+    if (!g.shot) return 0;
+    g.shot = false;
+    return 1;
+}
+
 int text_hook_take_reload(void) {
-    if (!g.started || !g.reload) return 0;
+    if (!g.reload) return 0;
     g.reload = false;
     return 1;
+}
+
+int text_hook_take_state(void) {
+    if (!g.state) return 0;
+    g.state = false;
+    return 1;
+}
+
+int text_hook_take_hide(void) {
+    if (!g.hide) return 0;
+    g.hide = false;
+    return 1;
+}
+
+uint64_t text_hook_take_key(void) {
+    const uint64_t km = g.key_mask;
+    g.key_mask = 0;
+    return km;
 }
 
 void text_hook_set_online(int download, int report) {
@@ -803,14 +992,31 @@ void text_hook_stop(void) {
     g.started = false;
 }
 
-size_t text_hook_snapshot(uint32_t *cps, size_t cap, uint64_t *title, uint32_t *seq) {
-    if (!g.started) return 0;
+size_t text_hook_snapshot_meta(uint32_t *cps, size_t cap, TextHookMeta *meta) {
+    if (!g.started) {
+        if (meta) memset(meta, 0, sizeof(*meta));
+        return 0;
+    }
     mutexLock(&g.mx);
-    size_t n = g.text.n < cap ? g.text.n : cap;
-    memcpy(cps, g.text.cps, n * sizeof(uint32_t));
-    if (title) *title = g.text_title;
-    if (seq) *seq = g.text.seq;
+    const size_t n = (cps && cap > 0) ? (g.text.n < cap ? g.text.n : cap) : 0;
+    if (n > 0) memcpy(cps, g.text.cps, n * sizeof(uint32_t));
+    if (meta) {
+        meta->title = g.text_title;
+        meta->last_ms = g.text.last_ms;
+        meta->now_ms = now_ms();
+        meta->seq = g.text.seq;
+        meta->session_gen = g.session_gen;
+        meta->attached = g.attached ? 1 : 0;
+    }
     mutexUnlock(&g.mx);
+    return n;
+}
+
+size_t text_hook_snapshot(uint32_t *cps, size_t cap, uint64_t *title, uint32_t *seq) {
+    TextHookMeta meta;
+    const size_t n = text_hook_snapshot_meta(cps, cap, &meta);
+    if (title) *title = meta.title;
+    if (seq) *seq = meta.seq;
     return n;
 }
 

@@ -34,6 +34,10 @@ typedef struct TextHookCfg {
     int fix_report;
     /* cmd file "restart": called on the hook thread; the overlay loads safir.ovl again. */
     void (*on_restart)(void);
+    /* cmd file unattended test controls (all optional). */
+    void (*on_show)(void);
+    void (*on_unload)(void);
+    int (*is_open)(void);
 } TextHookCfg;
 
 /* Settings: the two fix server switches, from the next game start on. */
@@ -43,6 +47,17 @@ void text_hook_set_online(int download, int report);
 void text_hook_rehook(void);
 /* 1 once after the cmd file said "reload": the UI reads config.ini again. */
 int text_hook_take_reload(void);
+/* 1 once after the cmd file said "shot": the UI saves its framebuffer (switch/safir/shot.fb). */
+int text_hook_take_shot(void);
+/* 1 once after the cmd file said "state": the UI writes switch/safir/state.txt. */
+int text_hook_take_state(void);
+/* 1 once after the cmd file said "hide": the UI hides the overlay. */
+int text_hook_take_hide(void);
+/* Pending injected HidNpadButton_* mask from cmd file "key <NAME>", 0 if none. */
+uint64_t text_hook_take_key(void);
+/* The UI thread calls this while the hooks are off (no hook thread): it reads the cmd file
+ * itself, at most once every 300 ms, so cmd controls still work while shown. */
+void text_hook_poll_cmd(void (*on_restart)(void), void (*on_unload)(void));
 
 /* Starts the thread. 0 on success. */
 int text_hook_start(const TextHookCfg *cfg);
@@ -51,6 +66,16 @@ void text_hook_stop(void);
 
 /* Copies the hooked text of the game running now. Returns the number of code points (0: no
  * text yet). *title gets the game it came from, *seq changes whenever the text changes. */
+typedef struct TextHookMeta {
+    uint64_t title;
+    uint64_t last_ms;
+    uint64_t now_ms;
+    uint32_t seq;
+    uint32_t session_gen;
+    uint8_t attached;
+} TextHookMeta;
+
+size_t text_hook_snapshot_meta(uint32_t *cps, size_t cap, TextHookMeta *meta);
 size_t text_hook_snapshot(uint32_t *cps, size_t cap, uint64_t *title, uint32_t *seq);
 
 /* One line on what the hooks are doing ("hooked 3 of 3 (1.0.2)", "no script", ...).
