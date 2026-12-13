@@ -1097,6 +1097,12 @@ namespace tsl {
              * @brief safir: takes the framebuffers back: clears both to transparent (whatever vi
              *        shows first is then empty), flushes them and shows the layer again.
              */
+            /* Safir patch: the framebuffer being drawn (block-linear RGBA4444), valid inside
+             * draw() only; for the "shot" debug dump. */
+            static const void *drawingFramebuffer() {
+                return Renderer::get().m_currentFramebuffer;
+            }
+
             static void returnFramebuffers() {
                 Renderer &r = Renderer::get();
                 if (!r.m_lent)
@@ -3486,6 +3492,27 @@ namespace tsl {
             eventFire(&g_shData->comboEvent);
         }
 
+        /* Safir patch: show/key/query overlay state from the command poller thread. */
+        inline void requestShowFromThread() {
+            if (!g_shData) return;
+            std::scoped_lock lock(g_shData->dataMutex);
+            if (!g_shData->overlayOpen)
+                eventFire(&g_shData->comboEvent);
+        }
+
+        inline void injectKeyFromThread(u64 key) {
+            if (!g_shData || key == 0) return;
+            std::scoped_lock lock(g_shData->dataMutex);
+            if (g_shData->overlayOpen)
+                g_shData->keysDownPending |= key;
+        }
+
+        inline bool isOverlayOpen() {
+            if (!g_shData) return false;
+            std::scoped_lock lock(g_shData->dataMutex);
+            return g_shData->overlayOpen;
+        }
+
 
         /**
          * @brief Extract values from Tesla settings file
@@ -3579,9 +3606,11 @@ namespace tsl {
                     if (hidGetTouchScreenStates(&shData->touchState, 1) == 0)
                         shData->touchState = { 0 };
 
-                    const u64 extraCombo = tsl::cfg::extraLaunchCombo;
+                    const u64 extraCombo = __atomic_load_n(&tsl::cfg::extraLaunchCombo, __ATOMIC_ACQUIRE);
                     const bool mainComboHit = ((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo;
-                    const bool extraComboHit = extraCombo != 0 && ((shData->keysHeld & extraCombo) == extraCombo) && (shData->keysDown & extraCombo);
+                    // Single-button shortcuts must leave the popup's own controls usable.
+                    const bool extraComboHit = extraCombo != 0 && (!shData->overlayOpen || (extraCombo & (extraCombo - 1))) &&
+                        ((shData->keysHeld & extraCombo) == extraCombo) && (shData->keysDown & extraCombo);
                     /* safir: two fingers on the screen, for games that use the button combo themselves. It fires
                      * once, when the second finger lands; lifting both fingers re-arms it. */
                     static s32 s_prevTouches = 0;
@@ -3597,7 +3626,8 @@ namespace tsl {
                             eventFire(&shData->comboEvent);
                     }
 
-                    shData->keysDownPending |= shData->keysDown;
+                    if (mainComboHit || extraComboHit || touchHit) shData->keysDownPending = 0;
+                    else if (shData->overlayOpen) shData->keysDownPending |= shData->keysDown;
                 }
 
                 //20 ms

@@ -16,6 +16,21 @@ You need **Atmosphère** with **nx-ovlloader** (Tesla menu) or **Ultrahand**, an
 3. Go back to your game and press **ZL+ZR**.
 4. Move between words with the **D-pad**, press **A** for the dictionary popup, and **B** to go back to the game.
 
+## Reader controls in development builds
+
+Press **X** in Safir to open Settings.
+
+- **Instant hook textbox** → **Safir** shows the latest text from an attached game hook in a separate panel. It skips screen capture when the text fits and reuses the selection on repeated opens. **Game** keeps the selection over the game’s glyphs. Press **Y** for a fresh OCR scan.
+- **Scan buttons** opens a picker. Move with the D-pad, toggle buttons with **A**, save with **X**, or cancel with **B**. A single button opens the overlay and keeps its usual function inside it. The default is **ZL+ZR**.
+- **Pitch accent** draws a line above high kana and below low kana. A step down at the right edge marks a drop after the word. For example, できる goes low, high, low. Safir uses the first listed pronunciation and skips the line if the reading is missing from the index or the full contour won't fit. The SD package includes the [Kanjium](https://github.com/mifunetoshiro/kanjium) index and its [license](tools/pitch-license.txt).
+- **OCR model** → **Large** requires extra loader memory, a dedicated model block and Instant scan off. Restart Safir to apply it. Safir falls back to Auto if the model or space is unavailable. The active model appears in Settings.
+
+### Make an Anki card
+
+Press **−** on a dictionary entry to preview the word, reading, meanings and selected line. **Y** includes or excludes that line. **B** cancels. **A** sends the note to AnkiConnect. Safir asks Anki to reject duplicates in that deck.
+
+For first-time setup, press **X** in the preview. With Anki and AnkiConnect running on a reachable PC, choose **Anki PC**, then load the deck and note type lists with **A**. Use left and right to choose each value. Map **Word field** and **Answer field** to two different fields. The answer combines the reading, meanings, optional line with the word in bold, and game title ID. Return to the entry and press **−** again to review the destination.
+
 ## Documentation
 
 All details are in the **[wiki](https://github.com/Zureteiru/safir/wiki)**:

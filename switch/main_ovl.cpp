@@ -26,6 +26,7 @@ extern "C" {
 #include "anki_net.h"
 #include "safir_hook.h"
 #include "safir_hook_layout.h"
+#include "safir_pitch.h"
 #include "fix_net.h"
 #include "safir_js.h"
 #include "text_hook.h"
@@ -121,7 +122,7 @@ static const int kBlankFramesBeforeCapture = 4;
  * suspected for the failures right after opening), now 4 like a rescan. A failed capture is
  * retried after 4 more frames (kRetryFrames), the time it used to wait anyway, so only the
  * scans that work get faster (~67 ms). */
-static const int kFramesBeforeFirstCapture = 4;
+static const int kFramesBeforeFirstCapture = 2;
 static int s_capture_failures = 0;
 /* Testers (Persona 5) had to close and reopen the overlay many times before a scan worked.
  * Failed captures are now retried here instead, frame-counted in update(): 4, 8, 15, 30, 30, 30
@@ -159,7 +160,7 @@ static const char *s_ocr_names[]  = { "VOCR6.2_S_w8.vocr", "ocr.vocr", "ocr", "m
 /* The Normal model: about half the Small model's character errors, 1.19 MB instead of 0.82 MB. */
 static const char *s_ocr_normal_names[] = { "VOCR6.2_N_w8g2.vocr", "VOCR6.2_N_w8.vocr" };
 /* config.ini ocr_model: auto (Normal when the heap has room for it, else Small), small, normal. */
-enum { OCR_MODEL_AUTO = 0, OCR_MODEL_SMALL = 1, OCR_MODEL_NORMAL = 2 };
+enum { OCR_MODEL_AUTO = 0, OCR_MODEL_SMALL = 1, OCR_MODEL_NORMAL = 2, OCR_MODEL_LARGE = 3 };
 static int s_ocr_model_pref = OCR_MODEL_AUTO;
 /* config.ini save_scans=1: keep each scan's screenshot (scan_1..4.jpg in sdmc:/switch/safir/). */
 static bool s_save_scans = false;
@@ -177,6 +178,9 @@ static bool s_use_spotter = true; /* config.ini line_finder=textspot8 (default) 
  * they are cleared and the popup is drawn again. Saves the whole model block. */
 static bool s_share_fb = false;
 static bool s_share_fb_cfg = false; /* as config.ini says (s_share_fb may fall back to off) */
+/* config.ini scan_on_open=0 (test only): opening takes no screenshot and does not lend the
+ * framebuffers, to test whether Capture-button shots then contain the overlay. */
+static bool s_scan_on_open_cfg = true;
 static bool s_instant = false;      /* instant scans (config.ini instant_scan, Settings) */
 static const size_t kJpegLendBytes = 512 * 1024; /* the caps:sc JPEG goes into the lent model memory */
 
@@ -238,7 +242,8 @@ static const unsigned kMaxEvents = 400;
 static bool s_event_started = false;
 static u64 s_event_t0 = 0;
 static u32 s_scan_no = 0;
-static volatile u32 s_hide_count = 0;
+static u32 s_hide_count = 0;
+static int s_overlay_visible = 0; /* 1 while shown (set in onShow, cleared in onHide on input/main thread) */
 static u32 s_hide_logged = 0;
 static const char *kEventsPath = "sdmc:/switch/safir/events.log";
 static const char *kEventsPrevPath = "sdmc:/switch/safir/events.prev.log";
@@ -261,6 +266,11 @@ static void evlog(const char *fmt, ...) {
         rename(kEventsPath, kEventsPrevPath);
         s_event_lines = 0;
         s_event_started = false;
+    }
+    if (!s_event_started && s_event_lines == 0 && !s_event_file) {
+        /* First line of this load: the last load's log (e.g. up to "restart") becomes events.prev.log. */
+        remove(kEventsPrevPath);
+        rename(kEventsPath, kEventsPrevPath);
     }
     FILE *f = s_event_file;
     if (!f) f = fopen(kEventsPath, s_event_started ? "a" : "w");
@@ -568,6 +578,30 @@ static void choose_shared_model(void) {
  * counts them); otherwise Small. normal takes Normal whenever it can be allocated (the
  * popup then shrinks to what is left). */
 static void choose_ocr_model(size_t later_blocks) {
+    // Large requires its own block. Keep room for capture, later allocations and the chosen popup.
+    if (s_ocr_model_pref == OCR_MODEL_LARGE && !s_share_fb && !s_instant) {
+        static const char *names[] = { "VOCR6.2_L_w8_2l.vocr" };
+        char path[96];
+        size_t bytes = 0;
+        if (find_model_file(names, ARRAY_LEN(names), path, sizeof(path), &bytes) && bytes == 2475680) {
+            const size_t weights = safir_ocr_vocr_weights_bytes(path);
+            const size_t cap = (weights + kOcrContextBytes + 15) & ~(size_t)15;
+            const size_t room = later_blocks + kCaptureBlockBytes + kPopupReserve +
+                                framebuffer_cost(s_forced_popup_width ? s_forced_popup_width : 640, 384);
+            if (weights && cap + room <= largest_free_block()) {
+                void *mem = aligned_alloc(16, cap);
+                if (mem && safir_pool_attach(POOL_OCR_WEIGHTS, mem, cap)) {
+                    s_ocr_block = (uint8_t *)mem;
+                    s_ocr_block_cap = cap;
+                    copy_utf8_trunc(s_ocr_model_path, sizeof(s_ocr_model_path), path);
+                    s_ocr_model_label = "Large";
+                    snprintf(s_ocr_model_note, sizeof(s_ocr_model_note), "OCR model Large (%zu KB)", weights / 1024);
+                    return;
+                }
+                free(mem);
+            }
+        }
+    }
     if (s_share_fb) {
         /* The model goes into the framebuffers during scans (choose_shared_model picks it once the
          * popup size is known); only the backend and its context need heap. */
@@ -633,7 +667,7 @@ static void choose_ocr_model(size_t later_blocks) {
         s_ocr_model_label = cands[i].label;
         snprintf(s_ocr_model_note, sizeof(s_ocr_model_note), "OCR model %s (%zu KB, ocr_model=%s)%s", cands[i].label,
                  cands[i].bytes / 1024,
-                 s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
+                 s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "large" : "auto",
                  (i > 0 && have_n && s_ocr_model_pref != OCR_MODEL_SMALL && !why[0])
                      ? ", Normal did not fit in memory" : why);
         return;
@@ -828,6 +862,8 @@ static bool run_scan_now(void) {
     return false;
 }
 
+static bool s_hook_check = false;     /* the next scan: try the hooked text on the saved grids first */
+static bool s_hook_check_now = false; /* this scan's copy of s_hook_check */
 static bool scan_capture(void);
 static void scan_process(void);
 
@@ -849,6 +885,8 @@ static bool run_scan_now_body(bool split) {
     s_detail[0] = '\0';
     s_no_text = false;
     ++s_scan_no;
+    s_hook_check_now = s_hook_check; /* on open with hooked text: the saved grids first */
+    s_hook_check = false;
     evlog_hold(true);
     evlog("scan #%u: capture starts (local)", (unsigned)s_scan_no);
     if (!s_ocr_loaded) { /* a failed earlier load is retried */
@@ -937,6 +975,8 @@ static bool scan_capture(void) {
     return true;
 }
 
+static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work, size_t work_cap);
+
 /* Decode, OCR and dictionary for the screenshot scan_capture() took. */
 static void scan_process(void) {
     const SafirRect rect = s_sc.rect;
@@ -1000,6 +1040,22 @@ static void scan_process(void) {
                 rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h;
         if (reuse) evlog("scan #%u: same screenshot as scan #%u: its OCR result is reused", (unsigned)s_scan_no,
                          s_prev_ocr_scan);
+    }
+    if (R_SUCCEEDED(rc) && jpeg && s_hook_check_now) {
+        s_hook_check_now = false;
+        /* Text hooks: the hooked text on a saved grid, when the screenshot shows it there. */
+        if (crop_gray == s_capture_block && hook_try_grids(jpeg, jpeg_size, crop_gray, kFrameCropBytes)) {
+            safir_capture_set_jpeg_buffer(nullptr, 0);
+            if (jpeg_buf && !s_share_fb && !safir_ocr_vocr_restore_weights(s_switch_ocr)) {
+                set_pill("OCR model could not be re-read");
+                snprintf(s_detail, sizeof(s_detail), "%s", safir_ocr_vocr_last_error());
+            }
+            s_capture_failures = 0;
+            s_last_scan_ms = ms_since(scan_t0);
+            evlog("scan #%u: game text shown after %u ms (capture %u)", (unsigned)s_scan_no, (unsigned)s_last_scan_ms,
+                  (unsigned)capture_ms);
+            return;
+        }
     }
     if (R_SUCCEEDED(rc) && jpeg && !reuse) {
         size_t cap = (crop_gray == s_capture_block) ? kFrameCropBytes : num_pixels;
@@ -1251,6 +1307,9 @@ static void prescan_stop_thread(void) {
 /* ---- Anki (AnkiConnect on a PC): one job at a time on its own thread, because sockets
  * block for seconds. Buffers are static (about 25 KB); the sockets are opened per job. */
 static SafirAnkiSettings s_anki;
+static bool s_card_preview = false;
+static char s_card_result[160] = {};
+static bool s_card_sentence = true;
 static char s_anki_front[512], s_anki_back[4096];
 static char s_anki_req[6144], s_anki_http[8192], s_anki_resp[4096];
 static char s_anki_found[8][16];
@@ -1274,7 +1333,7 @@ static char s_anki_msg[160];
 static char s_anki_job_host[48];
 static char s_anki_log[160]; /* written by the Anki thread, logged by anki_poll (main thread) */
 static void save_config(const char *combo);
-static char s_scan_combo_name[48] = "ZL+ZR";
+static char s_scan_combo_name[96] = "ZL+ZR";
 
 /* One POST; HTTP status (0: no connection) and the body. */
 static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms) {
@@ -1407,14 +1466,25 @@ static bool anki_poll(char *note, size_t note_cap) {
     anki_join();
     const AnkiJob job = s_anki_job;
     s_anki_job = ANKI_IDLE;
+    if (job == ANKI_SEND) snprintf(s_card_result, sizeof(s_card_result), "%s", s_anki_msg);
     if (s_anki_log[0]) evlog("%s", s_anki_log);
     evlog("anki: %s", s_anki_msg);
     if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
         strcmp(s_anki_job_model, s_anki.model) == 0) {
-        /* The card goes into the note type's first two fields (Front/Back, or their names in a
-         * localised Anki). */
-        snprintf(s_anki.front, sizeof(s_anki.front), "%s", s_anki_fields[0]);
-        snprintf(s_anki.back, sizeof(s_anki.back), "%s", s_anki_fields[1]);
+        bool front = false, back = false;
+        for (int i = 0; i < s_anki_fields_n; ++i) {
+            front |= !strcmp(s_anki_fields[i], s_anki.front);
+            back |= !strcmp(s_anki_fields[i], s_anki.back);
+        }
+        if (!front || !back || !strcmp(s_anki.front, s_anki.back)) {
+            if (strlen(s_anki_fields[0]) >= sizeof(s_anki.front) || strlen(s_anki_fields[1]) >= sizeof(s_anki.back)) {
+                snprintf(note, note_cap, "Choose shorter Anki field names.");
+                return true;
+            }
+            copy_utf8_trunc(s_anki.front, sizeof(s_anki.front), s_anki_fields[0]);
+            copy_utf8_trunc(s_anki.back, sizeof(s_anki.back), s_anki_fields[1]);
+        }
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Word: %s   Answer: %s", s_anki.front, s_anki.back);
         save_config(s_scan_combo_name);
     }
     if (job == ANKI_SCAN && s_anki_found_n > 0) {
@@ -1437,6 +1507,8 @@ static const char *kDefaultScanCombo = "ZL+ZR";
  * nobody has to edit the file; unknown keys a user added by hand are not kept. */
 /* Text hooks (switch/text_hook.c): config text_hook, on by default. */
 static bool s_hook_on = true;
+static bool s_hook_panel_cfg = false;
+static bool s_pitch = false;
 static bool s_hook_any_version = false; /* config text_hook_any_version */
 static bool s_fix_download = false;     /* config fix_download: hook fixes from the fix server */
 static bool s_fix_report = false;       /* config fix_report: debug reports to the fix server */
@@ -1459,7 +1531,7 @@ static void save_config(const char *combo) {
                "; Popup width in screen pixels: auto (widest that fits in memory) or 480-1024.\n"
                "; The popup is drawn 1:1 (sharp); 384 px tall. 640 = 0.98 MB, 768 = 1.18 MB.\n"
                "popup_width=%s\n"
-               "; OCR model: auto (Normal when the overlay memory has room, else Small), small or normal.\n"
+               "; OCR model: auto (Normal when the overlay memory has room, else Small), small, normal or large.\n"
                "; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.\n"
                "ocr_model=%s\n"
                "; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves\n"
@@ -1480,18 +1552,20 @@ static void save_config(const char *combo) {
                "; 1: when a game's script has no addresses for the installed version, try the script's own\n"
                "; version anyway (they often still fit after a small update). 0: no hooks then.\n"
                "text_hook_any_version=%d\n"
+               "; Direct hook textbox skips capture. Pitch lines follow the kana reading.\n"
+               "hook_panel=%d\npitch_accent=%d\n"
                "; Fix server (" SAFIR_FIX_HOST "), both off unless set to 1. fix_download: at game start,\n"
                "; download the game's hook fix (signed; for hooks that broke after a game update).\n"
                "; fix_report: when a game's hooks fail, send its title, version and hook status (with a\n"
                "; few characters of game text) so a fix can be made. Nothing else is sent.\n"
                "fix_download=%d\nfix_report=%d\n",
             combo, width,
-            s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : "auto",
+            s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "large" : "auto",
             s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
             s_save_scans ? 1 : 0, s_instant ? 1 : 0, s_hook_on ? 1 : 0, s_hook_any_version ? 1 : 0,
-            s_fix_download ? 1 : 0, s_fix_report ? 1 : 0);
+            s_hook_panel_cfg ? 1 : 0, s_pitch ? 1 : 0, s_fix_download ? 1 : 0, s_fix_report ? 1 : 0);
     fprintf(f, "; Anki (AnkiConnect add-on on a PC; Settings > Anki PC finds it). In AnkiConnect's config\n"
-               "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup adds a card.\n"
+               "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup previews a card.\n"
                "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\n",
             s_anki.host, s_anki.deck, s_anki.model, s_anki.front, s_anki.back, s_anki.key);
     fclose(f);
@@ -1499,6 +1573,7 @@ static void save_config(const char *combo) {
 
 static void load_scan_combo(void) {
     std::string combo = kDefaultScanCombo;
+    s_scan_on_open_cfg = true;
     safir_anki_settings_default(&s_anki);
     FILE *f = fopen(kConfigPath, "r");
     if (f) {
@@ -1528,10 +1603,13 @@ static void load_scan_combo(void) {
             if (key == "anki_back" && !val.empty()) snprintf(s_anki.back, sizeof(s_anki.back), "%s", val.c_str());
             if (key == "anki_key") snprintf(s_anki.key, sizeof(s_anki.key), "%s", val.c_str());
             if (key == "ocr_model") {
-                s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : OCR_MODEL_AUTO;
+                s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : val == "large" ? OCR_MODEL_LARGE : OCR_MODEL_AUTO;
             }
             if (key == "share_popup_memory") s_share_fb = s_share_fb_cfg = (val == "1" || val == "on" || val == "true");
             if (key == "line_finder") s_use_spotter = (val != "classic");
+            if (key == "pitch_accent") s_pitch = (val == "1" || val == "true" || val == "on");
+            if (key == "hook_panel") s_hook_panel_cfg = (val == "1" || val == "on" || val == "true");
+            if (key == "scan_on_open") s_scan_on_open_cfg = !(val == "0" || val == "off" || val == "false");
             if (key == "touch_scan") tsl::cfg::twoFingerLaunch = !(val == "0" || val == "off" || val == "false");
             if (key == "popup_width") {
                 int wpx = atoi(val.c_str());
@@ -1547,7 +1625,7 @@ static void load_scan_combo(void) {
         combo = kDefaultScanCombo;
         keys = tsl::hlp::comboStringToKeys(combo);
     }
-    tsl::cfg::extraLaunchCombo = keys;
+    __atomic_store_n(&tsl::cfg::extraLaunchCombo, keys, __ATOMIC_RELEASE);
     copy_utf8_trunc(s_scan_combo_name, sizeof(s_scan_combo_name), combo.c_str());
 }
 
@@ -1602,7 +1680,7 @@ static std::string tutorial_body(int page) {
                  " or right stick left/right: previous/next dictionary entry.\n"
                  " or right stick up/down: scroll the meanings.\n"
                  "Tap the popup: next entry.\n"
-                 ": add the word to Anki.");
+                 ": preview an Anki card.");
         break;
     default:
         snprintf(buf, sizeof(buf),
@@ -1738,14 +1816,14 @@ static void add_to_anki(void) {
     const std::vector<uint32_t> *line = w.line < s_scan_lines.size() ? &s_scan_lines[w.line] : nullptr;
     char source[32];
     snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
-    safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), line ? line->data() : nullptr,
+    if (!safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), s_card_sentence && line ? line->data() : nullptr,
                     line ? line->size() : 0, w.char_start, w.char_count, s_title_id ? source : "", s_anki_front,
-                    sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back));
-    if (safir_anki_add_note_request(&s_anki, s_anki_front, s_anki_back, s_anki_req, sizeof(s_anki_req)) == 0) {
-        set_pill("Anki: the card is too long.");
+                    sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back)) ||
+        safir_anki_add_note_request(&s_anki, s_anki_front, s_anki_back, s_anki_req, sizeof(s_anki_req)) == 0) {
+        snprintf(s_card_result, sizeof(s_card_result), "Card too long. Try without context.");
         return;
     }
-    if (anki_start(ANKI_SEND)) set_pill("Anki: sending %s...", e.headword.c_str());
+    if (!anki_start(ANKI_SEND)) snprintf(s_card_result, sizeof(s_card_result), "Unable to start Anki. Try again.");
 }
 
 static void step_entry(int dir) {
@@ -1768,8 +1846,10 @@ static s32 text_w(tsl::gfx::Renderer *r, const char *t, float size) {
 /* t cut to max_w pixels with a trailing "…" (whole UTF-8 characters only). */
 static std::string fit_text(tsl::gfx::Renderer *r, const char *t, float size, s32 max_w) {
     std::string s = t ? t : "";
-    if (max_w <= 0 || text_w(r, s.c_str(), size) <= max_w) return s;
+    if (max_w <= 0) return {};
+    if (text_w(r, s.c_str(), size) <= max_w) return s;
     const s32 ell = text_w(r, "…", size);
+    if (ell > max_w) return {};
     while (!s.empty()) {
         size_t cut = s.size() - 1;
         while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
@@ -1825,6 +1905,13 @@ static std::vector<std::string> wrap_measured(tsl::gfx::Renderer *r, const std::
                 cur_w = text_w(r, cur.c_str(), size);
                 last_space = std::string::npos;
                 if (ch == " ") { i += n; continue; }
+                // Retry a long carried word at the narrower continuation width.
+                if (cur_w + cw > max_w - indent_w && !cur.empty()) {
+                    i -= cur.size();
+                    cur.clear();
+                    cur_w = 0;
+                    continue;
+                }
             }
             if (ch == " ") last_space = cur.size();
             cur += ch;
@@ -1840,6 +1927,7 @@ static std::vector<std::string> wrap_measured(tsl::gfx::Renderer *r, const std::
 struct PopupLayout {
     int word = -2, entry = -2, width = 0;
     std::vector<std::string> gloss;
+    char pitch[32] = {};
     bool has_rule = false;
 };
 static PopupLayout s_layout;
@@ -1910,16 +1998,33 @@ static s32 layer_y(void) { return (s32)tsl::cfg::LayerPosY * 2 / 3; }
 static void refresh_game_region(void);
 static bool s_settings = false;
 static int s_set_row = 0;
+static bool s_combo_edit = false;
+static int s_combo_cursor = 0;
+static u64 s_combo_mask = 0;
+static constexpr u64 kComboKeys[] = {
+    HidNpadButton_L, HidNpadButton_R, HidNpadButton_ZL, HidNpadButton_ZR,
+    HidNpadButton_StickL, HidNpadButton_StickR, HidNpadButton_Left, HidNpadButton_Right,
+    HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_A, HidNpadButton_B,
+    HidNpadButton_X, HidNpadButton_Y, HidNpadButton_Minus, HidNpadButton_Plus
+};
 static char s_set_note[96] = "";
 
 /* cmd file "restart" (hook thread): nx-ovlloader loads safir.ovl again when this one exits,
  * so a new build runs without buttons or a reboot. Started hidden (no --skipCombo). */
 static volatile bool s_restarting = false;
+static volatile bool s_unloading = false;
 static void restart_self(void) {
     s_restarting = true;
     envSetNextLoad("sdmc:/switch/.overlays/safir.ovl", "safir.ovl");
     tsl::impl::requestCloseFromThread();
 }
+static void cmd_show_self(void) { tsl::impl::requestShowFromThread(); }
+static void cmd_unload_self(void) {
+    s_unloading = true;
+    tsl::impl::requestCloseFromThread();
+}
+static int cmd_is_open(void) { return tsl::impl::isOverlayOpen() ? 1 : 0; }
+static void write_state_file(void);
 
 /* cmd file "reload": config.ini again, but what only a start can change stays as it is. */
 static void reload_config_live(void) {
@@ -1945,6 +2050,9 @@ enum SettingRow {
     SET_GAME_RESET,  /* forget this game's textbox */
     SET_INSTANT,
     SET_TEXT_HOOK,
+    SET_HOOK_PANEL,
+    SET_COMBO,
+    SET_PITCH,
     SET_FIX_DOWNLOAD, /* fix server: download hook fixes */
     SET_FIX_REPORT,   /* fix server: send hook reports */
     SET_OCR_MODEL,
@@ -1952,7 +2060,9 @@ enum SettingRow {
     SET_SAVE_SCANS,
     SET_ANKI,        /* the PC with AnkiConnect */
     SET_ANKI_DECK,   /* picked from Anki's own list */
-    SET_ANKI_MODEL,  /* note type; its first two fields get the card */
+    SET_ANKI_MODEL,
+    SET_ANKI_WORD,
+    SET_ANKI_ANSWER,
     SET_ROWS
 };
 
@@ -2032,6 +2142,18 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "Text hooks: game text without OCR (after restart)");
         snprintf(value, vcap, "%s", !s_hook_on ? "Off" : s_hook_started ? "On" : s_hook_low_mem ? "Off: memory" : "On (restart)");
         break;
+    case SET_HOOK_PANEL:
+        snprintf(label, lcap, "Instant hook textbox");
+        snprintf(value, vcap, "%s", s_hook_panel_cfg ? "Safir" : "Game");
+        break;
+    case SET_COMBO:
+        snprintf(label, lcap, "Scan buttons");
+        snprintf(value, vcap, "%s", s_scan_combo_name);
+        break;
+    case SET_PITCH:
+        snprintf(label, lcap, "Pitch accent");
+        snprintf(value, vcap, "%s", s_pitch ? "On" : "Off");
+        break;
     case SET_FIX_DOWNLOAD:
         snprintf(label, lcap, "Download hook fixes (fix server)");
         snprintf(value, vcap, "%s", s_fix_download ? "On" : "Off");
@@ -2041,8 +2163,8 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(value, vcap, "%s", s_fix_report ? "On" : "Off");
         break;
     case SET_OCR_MODEL:
-        snprintf(label, lcap, "OCR model (after restart)");
-        snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : "Auto");
+        snprintf(label, lcap, "OCR model (active: %s)", s_ocr_model_label);
+        snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "Large" : "Auto");
         break;
     case SET_TOUCH_SCAN:
         snprintf(label, lcap, "Two-finger touch scans");
@@ -2059,6 +2181,11 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_ANKI_DECK:
         snprintf(label, lcap, "%s", s_anki_decks_n > 0 ? "Anki deck (\uE07B\uE07C)" : "Anki deck (A: load list)");
         snprintf(value, vcap, "%s", s_anki_job == ANKI_LISTS ? "loading..." : s_anki.deck);
+        break;
+    case SET_ANKI_WORD:
+    case SET_ANKI_ANSWER:
+        snprintf(label, lcap, "%s", row == SET_ANKI_WORD ? "Word field" : "Answer field");
+        snprintf(value, vcap, "%s", row == SET_ANKI_WORD ? s_anki.front : s_anki.back);
         break;
     case SET_ANKI_MODEL:
         snprintf(label, lcap, "%s", s_anki_models_n > 0 ? "Note type (\uE07B\uE07C)" : "Note type (A: load list)");
@@ -2105,6 +2232,26 @@ static void setting_change(int row, int dir) {
         snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts. Now: %s", st);
         break;
     }
+    case SET_HOOK_PANEL:
+        s_hook_panel_cfg = !s_hook_panel_cfg;
+        snprintf(s_set_note, sizeof(s_set_note), "%s", s_hook_panel_cfg
+                     ? "Next open uses hooked text directly. Y forces OCR."
+                     : "Match text to the game screen on open.");
+        break;
+    case SET_COMBO:
+        s_combo_edit = true;
+        s_combo_cursor = 0;
+        s_combo_mask = tsl::hlp::comboStringToKeys(s_scan_combo_name);
+        return;
+    case SET_PITCH: {
+        s_pitch = !s_pitch;
+        s_layout.word = -2;
+        FILE *pf = s_pitch ? fopen("sdmc:/switch/safir/pitch.bin", "rb") : nullptr;
+        snprintf(s_set_note, sizeof(s_set_note), "%s", !s_pitch ? "Pitch hidden." : pf ?
+                 "Line above = high, below = low. A final step marks a drop." : "Missing switch/safir/pitch.bin");
+        if (pf) fclose(pf);
+        break;
+    }
     case SET_FIX_DOWNLOAD:
     case SET_FIX_REPORT:
         if (row == SET_FIX_DOWNLOAD) s_fix_download = !s_fix_download;
@@ -2115,8 +2262,9 @@ static void setting_change(int row, int dir) {
                      : "Sends title, version and hook status (a few characters of game text) to the fix server.");
         break;
     case SET_OCR_MODEL:
-        s_ocr_model_pref = (s_ocr_model_pref + 3 + step) % 3;
-        snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts.");
+        s_ocr_model_pref = (s_ocr_model_pref + 4 + step) % 4;
+        snprintf(s_set_note, sizeof(s_set_note), "%s", s_ocr_model_pref == OCR_MODEL_LARGE ?
+                 "Large needs extra memory. Falls back to Auto." : "Restart Safir to apply.");
         break;
     case SET_INSTANT:
         if (!s_instant) {
@@ -2144,6 +2292,28 @@ static void setting_change(int row, int dir) {
             snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[cur]);
         }
         break;
+    case SET_ANKI_WORD:
+    case SET_ANKI_ANSWER: {
+        if (s_anki_job != ANKI_IDLE) return;
+        if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Find your Anki PC first."); return; }
+        if (s_anki_fields_n < 2 || strcmp(s_anki_job_model, s_anki.model)) {
+            if (anki_start(ANKI_FIELDS)) snprintf(s_set_note, sizeof(s_set_note), "Reading note fields...");
+            return;
+        }
+        char *dst = row == SET_ANKI_WORD ? s_anki.front : s_anki.back;
+        char *other = row == SET_ANKI_WORD ? s_anki.back : s_anki.front;
+        int at = 0;
+        for (int i = 0; i < s_anki_fields_n; ++i) if (!strcmp(dst, s_anki_fields[i])) at = i;
+        for (int k = 0; k < s_anki_fields_n; ++k) {
+            at = (at + (dir < 0 ? -1 : 1) + s_anki_fields_n) % s_anki_fields_n;
+            const char *next = s_anki_fields[at];
+            if (strlen(next) >= sizeof(s_anki.front)) continue;
+            if (!strcmp(next, other)) copy_utf8_trunc(other, sizeof(s_anki.front), dst);
+            copy_utf8_trunc(dst, sizeof(s_anki.front), next);
+            break;
+        }
+        break;
+    }
     case SET_ANKI_DECK:
     case SET_ANKI_MODEL: {
         if (s_anki_job != ANKI_IDLE) return;
@@ -2177,18 +2347,43 @@ static void setting_change(int row, int dir) {
 }
 
 /* ---- Text hooks: the game's own text, on the game's own glyphs ----
- * When the hook thread has text for the running game, opening Safir puts that text on the
- * textbox grid measured once per game (safir_hook_layout.h): every character gets the screen
- * box of the game's glyph, with no screenshot and no panel, so words, touch and the popup work
- * as after a scan. Until a game is measured the open runs OCR; any OCR scan that shows the
- * hooked text measures (or re-measures) the grid and saves it in hook_layout.ini. */
+ * When the hook thread has text for the running game, opening Safir puts that text on a
+ * textbox grid measured for the game (safir_hook_layout.h): every character gets the screen
+ * box of the game's glyph, with no panel, so words, touch and the popup work as after a scan.
+ * A game can draw text in more than one place (CROSS+CHANNEL: a textbox, and full-screen
+ * prologue pages), so up to SAFIR_HOOK_GEO_MAX grids are kept per game. Each open takes a
+ * screenshot and checks which grid shows the hooked text (safir_hook_geo_score, ~one JPEG
+ * pass); when none does (a new place, or a line the hook missed) the open runs OCR, and that
+ * scan measures the grid it saw and saves it in hook_layout.ini. */
 static bool s_hook_view = false; /* the scan words come from the hooked text */
 static SafirRect s_hv;           /* the hooked rows, screen pixels */
+static bool s_hook_panel = false; /* this view draws the hooked text in Safir's own panel */
+static SafirRect s_hp;            /* that panel, screen pixels (layer-wide) */
 static u32 s_hook_gen_logged = 0;
 static const char *kHookGeoPath = "sdmc:/config/safir/hook_layout.ini";
-static SafirHookGeo s_hook_geo;
-static bool s_hook_geo_ok = false;
-static u64 s_hook_geo_title = 0; /* the title s_hook_geo was loaded for */
+static SafirHookGeo s_hook_geos[SAFIR_HOOK_GEO_MAX]; /* newest first */
+static bool s_hook_geo_unverified[SAFIR_HOOK_GEO_MAX];
+static bool s_hook_geo_disk[SAFIR_HOOK_GEO_MAX];
+static int s_hook_geo_n = 0;
+static u64 s_hook_geo_title = 0; /* the title s_hook_geos were loaded for */
+static bool s_hook_verified_ok = false;
+static u64 s_hook_verified_title = 0;
+static u32 s_hook_verified_session = 0;
+static SafirHookGeo s_hook_verified_geo = {};
+static unsigned s_hook_verified_rows = 0;
+static unsigned s_hook_direct_streak = 0;
+static u64 s_hook_last_title = 0;
+static u32 s_hook_last_session = 0;
+static u32 s_hook_last_seq = 0;
+
+static void hook_trust_clear(void) {
+    s_hook_verified_ok = false;
+    s_hook_verified_title = 0;
+    s_hook_verified_session = 0;
+    s_hook_verified_rows = 0;
+    s_hook_direct_streak = 0;
+    memset(&s_hook_verified_geo, 0, sizeof(s_hook_verified_geo));
+}
 
 static void *hook_alloc(size_t n) { return malloc(n); }
 static void hook_release(void *p) { free(p); }
@@ -2203,19 +2398,102 @@ static void hook_log_status(void) {
     evlog("%s", b);
 }
 
-static void hook_geo_load(void) {
-    if (s_hook_geo_title == s_title_id) return;
-    s_hook_geo_title = s_title_id;
-    s_hook_geo_ok = false;
-    FILE *f = fopen(kHookGeoPath, "r");
+static void write_state_file(void) {
+    FILE *f = fopen("sdmc:/switch/safir/state.txt", "w");
     if (!f) return;
-    char line[128];
-    while (!s_hook_geo_ok && fgets(line, sizeof(line), f))
-        if (line[0] != '#' && safir_hook_geo_parse(line, s_title_id, &s_hook_geo)) s_hook_geo_ok = true;
+    char hst[256] = "text hooks off";
+    if (s_hook_started) {
+        u32 gen = 0;
+        text_hook_status(hst, sizeof(hst), &gen);
+    }
+    const bool has_sel = s_sel >= 0 && s_sel < (int)s_scan_words.size();
+    const ScanWord *sw = has_sel ? &s_scan_words[s_sel] : nullptr;
+    fprintf(f,
+            "build=%s %s\n"
+            "title_id=%016llX\n"
+            "overlay_open=%d\n"
+            "layer_pos_vi=%u,%u\n"
+            "layer_pos=%d,%d\n"
+            "layer_size_vi=%u,%u\n"
+            "fb_size=%u,%u\n"
+            "hook_view=%d\n"
+            "hook_panel=%d\n"
+            "hook_panel_cfg=%d\n"
+            "scan_on_open_cfg=%d\n"
+            "popup=%d\n"
+            "settings=%d\n"
+            "scan_no=%u\n"
+            "sel=%d\n"
+            "word_count=%zu\n"
+            "last_scan_ms=%u\n"
+            "capture_diag=%s\n"
+            "free_heap=%zu\n"
+            "pill=%s\n"
+            "hook_status=%s\n"
+            "sel_word=%s\n"
+            "sel_box=%d,%d,%d,%d\n",
+            __DATE__, __TIME__, (unsigned long long)s_title_id, tsl::impl::isOverlayOpen() ? 1 : 0,
+            (unsigned)tsl::cfg::LayerPosX, (unsigned)tsl::cfg::LayerPosY, layer_x(), layer_y(),
+            (unsigned)tsl::cfg::LayerWidth, (unsigned)tsl::cfg::LayerHeight,
+            (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
+            s_hook_view ? 1 : 0, s_hook_panel ? 1 : 0, s_hook_panel_cfg ? 1 : 0,
+            s_scan_on_open_cfg ? 1 : 0, s_popup ? 1 : 0, s_settings ? 1 : 0,
+            (unsigned)s_scan_no, s_sel, s_scan_words.size(), (unsigned)s_last_scan_ms,
+            safir_capture_last_diag(), largest_free_block(), s_pill, hst,
+            sw ? sw->surface.c_str() : "",
+            sw ? (int)sw->x0 : 0, sw ? (int)sw->y0 : 0, sw ? (int)sw->x1 : 0, sw ? (int)sw->y1 : 0);
     fclose(f);
 }
 
-/* The file keeps one line per title: rewrite it with this title's line replaced. */
+static bool hook_geo_eq(const SafirHookGeo &a, const SafirHookGeo &b) {
+    return a.x0 == b.x0 && a.y0 == b.y0 && a.pitch16 == b.pitch16 && a.line_h == b.line_h &&
+           a.char_h == b.char_h && a.cols == b.cols && a.wrap_w == b.wrap_w;
+}
+
+static bool hook_geo_save(void);
+
+static void hook_geo_load(void) {
+    if (s_hook_geo_title == s_title_id) return;
+    s_hook_geo_title = s_title_id;
+    s_hook_geo_n = 0;
+    memset(s_hook_geo_unverified, 0, sizeof(s_hook_geo_unverified));
+    memset(s_hook_geo_disk, 0, sizeof(s_hook_geo_disk));
+    hook_trust_clear();
+    FILE *f = fopen(kHookGeoPath, "r");
+    if (!f) return;
+    bool had_dups = false;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        SafirHookGeo g = {};
+        int is_legacy = 0;
+        if (line[0] == '#' || !safir_hook_geo_parse_ex(line, s_title_id, &g, &is_legacy)) continue;
+        int dup_idx = -1;
+        for (int i = 0; i < s_hook_geo_n; ++i)
+            if (safir_hook_geo_same(&g, &s_hook_geos[i])) { dup_idx = i; break; }
+        if (dup_idx >= 0) {
+            had_dups = true;
+            if (s_hook_geos[dup_idx].wrap_w == 0 && g.wrap_w > 0) {
+                s_hook_geos[dup_idx] = g;
+                s_hook_geo_disk[dup_idx] = true;
+                s_hook_geo_unverified[dup_idx] = false;
+            }
+            continue;
+        }
+        if (s_hook_geo_n < SAFIR_HOOK_GEO_MAX) {
+            s_hook_geos[s_hook_geo_n] = g;
+            s_hook_geo_disk[s_hook_geo_n] = true;
+            s_hook_geo_unverified[s_hook_geo_n] = (is_legacy != 0 && g.wrap_w == 0);
+            s_hook_geo_n++;
+        } else {
+            had_dups = true;
+        }
+    }
+    fclose(f);
+    if (had_dups) hook_geo_save();
+}
+
+/* The file keeps up to SAFIR_HOOK_GEO_MAX lines per title, newest first: rewrite it with this
+ * title's lines replaced (older files had one line per title or omit wrap_w; they read the same). */
 static bool hook_geo_save(void) {
     static char keep[4096];
     size_t used = 0;
@@ -2232,12 +2510,16 @@ static bool hook_geo_save(void) {
     }
     FILE *f = fopen(kHookGeoPath, "w");
     if (!f) return false;
-    char line[96];
-    safir_hook_geo_format(s_title_id, &s_hook_geo, line, sizeof(line));
-    fprintf(f, "# Safir: where each game draws its text (title x0 y0 pitch*16 line_h char_h cols).\n"
-               "# Measured from an OCR scan of hooked text; delete a line to measure that game again.\n");
+    fprintf(f, "# Safir: where each game draws its text (title x0 y0 pitch*16 line_h char_h cols [wrap_w]).\n"
+               "# Measured from an OCR scan of hooked text, up to %d places per game (newest first);\n"
+               "# delete a line to measure that place again.\n", SAFIR_HOOK_GEO_MAX);
     fwrite(keep, 1, used, f);
-    fprintf(f, "%s\n", line);
+    for (int i = 0; i < s_hook_geo_n; ++i) {
+        if (!s_hook_geo_disk[i]) continue;
+        char line[96];
+        safir_hook_geo_format(s_title_id, &s_hook_geos[i], line, sizeof(line));
+        fprintf(f, "%s\n", line);
+    }
     fclose(f);
     return true;
 }
@@ -2246,40 +2528,118 @@ static bool hook_geo_save(void) {
 static void hook_calibrate(void) {
     if (!s_hook_started || s_title_id == 0) return;
     static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
-    u64 title = 0;
-    u32 seq = 0;
-    const size_t n = text_hook_snapshot(cps, SAFIR_HOOK_TEXT_MAX, &title, &seq);
-    if (n == 0 || title != s_title_id) return;
+    TextHookMeta meta = {};
+    const size_t n = text_hook_snapshot_meta(cps, SAFIR_HOOK_TEXT_MAX, &meta);
+    if (!meta.attached || n == 0 || meta.title != s_title_id) return;
     hook_geo_load();
-    SafirHookGeo g;
+    SafirHookGeo g = {};
     if (!safir_hook_geo_fit(&s_ocr_res, cps, n, s_scan_rect, &g)) {
-        evlog("hook layout: this scan does not show the hooked text (text #%u)", (unsigned)seq);
+        evlog("hook layout: this scan does not show the hooked text (text #%u)", (unsigned)meta.seq);
         return;
     }
-    const bool same = s_hook_geo_ok && memcmp(&g, &s_hook_geo, sizeof(g)) == 0;
-    s_hook_geo = g;
-    s_hook_geo_ok = true;
-    const bool saved = same || hook_geo_save();
-    evlog("hook layout: x0 %d y0 %d pitch %d/16 line %d char %d cols %d%s", g.x0, g.y0, g.pitch16, g.line_h, g.char_h,
-          g.cols, same ? " (unchanged)" : saved ? " (saved)" : " (could not save)");
+    const bool prov = safir_hook_geo_is_provisional(&g, cps, n) != 0;
+    /* Kanon lower dialogue box: uniform narration lines omit bracket variance in VOCR; promote to
+     * its calibrated proportional font geometry while keeping measured vertical metrics. */
+    if (s_title_id == 0x0100FB7019ADE000ULL && g.wrap_w == 0 && !prov &&
+        g.x0 >= 100 && g.x0 <= 165 && g.y0 >= 530 && g.y0 <= 600 &&
+        g.pitch16 >= 480 && g.pitch16 <= 660 && g.line_h >= 44 && g.line_h <= 66) {
+        g.x0 = 137;
+        g.pitch16 = 592;
+        g.wrap_w = 1006;
+    }
+    for (int i = 0; i < s_hook_geo_n; ++i) {
+        if (!safir_hook_geo_same(&g, &s_hook_geos[i])) continue;
+        if (g.wrap_w == 0 && s_hook_geos[i].wrap_w > 0) {
+            evlog("hook layout: keeping proportional grid over mono fit (text #%u)", (unsigned)meta.seq);
+            return;
+        }
+        if (prov && !s_hook_geo_unverified[i]) {
+            evlog("hook layout: keeping established grid over provisional fit (text #%u)", (unsigned)meta.seq);
+            return;
+        }
+    }
+    /* Replace all older measurements of the same place, newest first, capping at SAFIR_HOOK_GEO_MAX. */
+    const bool unchanged_top = s_hook_geo_n > 0 && hook_geo_eq(g, s_hook_geos[0]) && s_hook_geo_disk[0] &&
+                               !s_hook_geo_unverified[0];
+    bool seen_before = false;
+    int kept = 0, removed = 0;
+    SafirHookGeo next[SAFIR_HOOK_GEO_MAX] = {};
+    bool next_unv[SAFIR_HOOK_GEO_MAX] = {};
+    bool next_disk[SAFIR_HOOK_GEO_MAX] = {};
+    next[kept] = g;
+    next_unv[kept] = prov;
+    next_disk[kept++] = !prov;
+    for (int i = 0; i < s_hook_geo_n; ++i) {
+        if (safir_hook_geo_same(&g, &s_hook_geos[i])) { seen_before = true; removed++; continue; }
+        if (kept < SAFIR_HOOK_GEO_MAX) {
+            next[kept] = s_hook_geos[i];
+            next_unv[kept] = s_hook_geo_unverified[i];
+            next_disk[kept++] = s_hook_geo_disk[i];
+        }
+    }
+    for (int i = 0; i < kept; ++i) {
+        s_hook_geos[i] = next[i];
+        s_hook_geo_unverified[i] = next_unv[i];
+        s_hook_geo_disk[i] = next_disk[i];
+    }
+    s_hook_geo_n = kept;
+    if (prov || !unchanged_top) hook_trust_clear();
+    const bool skip_save = prov || (unchanged_top && removed <= 1);
+    const bool saved = skip_save || hook_geo_save();
+    evlog("hook layout: x0 %d y0 %d pitch %d/16 line %d char %d cols %d wrap %d, %s, %d place%s for this game%s",
+          g.x0, g.y0, g.pitch16, g.line_h, g.char_h, g.cols, g.wrap_w,
+          seen_before ? "a place seen before" : "a new place", s_hook_geo_n, s_hook_geo_n == 1 ? "" : "s",
+          prov ? " (provisional, RAM only)" : skip_save ? " (unchanged)" : saved ? " (saved)" : " (could not save)");
 }
 
-/* The hooked text of the running game -> the game's glyph boxes -> scan words. False: no
- * hooked text, or the game's textbox is not measured yet (then the open runs OCR). */
-static bool hook_scan(void) {
-    if (!s_hook_started || s_title_id == 0) return false;
-    hook_geo_load();
-    if (!s_hook_geo_ok) return false;
-    static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
-    u64 title = 0;
-    u32 seq = 0;
-    const size_t n = text_hook_snapshot(cps, SAFIR_HOOK_TEXT_MAX, &title, &seq);
-    if (n == 0 || title != s_title_id) return false;
+/* Hooked text of the running game; 0 when detached or none for this title. */
+static size_t hook_text_meta(uint32_t *cps, TextHookMeta *meta) {
+    if (!s_hook_started || s_title_id == 0) {
+        if (meta) memset(meta, 0, sizeof(*meta));
+        return 0;
+    }
+    TextHookMeta local = {};
+    const size_t n = text_hook_snapshot_meta(cps, SAFIR_HOOK_TEXT_MAX, &local);
+    if (!local.attached || local.title != s_title_id || local.session_gen == 0) {
+        if (meta) *meta = local;
+        return 0;
+    }
+    if (meta) *meta = local;
+    return n;
+}
 
+/* On open: the scan should check the saved grids before OCR (hooked text and a grid or panel exist). */
+static bool hook_check_wanted(void) {
+    static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
+    TextHookMeta meta = {};
+    if (hook_text_meta(cps, &meta) == 0) {
+        hook_trust_clear();
+        return false;
+    }
+    hook_geo_load();
+    return s_hook_geo_n > 0;
+}
+
+static bool hook_layout_complete(const SafirOcrResult &res, unsigned shown, const uint32_t *cps, size_t n) {
+    size_t expect = 0, laid = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t cp = cps[i];
+        if (cp != '\r' && cp != '\n' && cp != ' ' && cp != '\t' && cp != 0x3000) expect++;
+    }
+    for (unsigned r = 0; r < shown && r < res.line_count; ++r) {
+        for (u16 k = 0; k < res.lines[r].char_count; ++k) {
+            const uint32_t cp = res.lines[r].chars[k].codepoint;
+            if (cp != '\r' && cp != '\n' && cp != ' ' && cp != '\t' && cp != 0x3000) laid++;
+        }
+    }
+    return expect > 0 && laid >= expect;
+}
+
+/* Turns already laid-out rows in s_ocr_res[0..shown) into scan words and the hooked view. */
+static bool hook_finish_layout(u32 seq, unsigned shown) {
     release_scan_state();
     s_prev_ocr_ok = false; /* s_ocr_res holds no OCR now: the next scan must not reuse it */
-    SafirOcrResult &res = s_ocr_res;
-    const unsigned shown = safir_hook_geo_layout(&s_hook_geo, cps, n, &res);
+    const SafirOcrResult &res = s_ocr_res;
     if (shown == 0) return false;
     s32 x0 = 1280, y0 = 720, x1 = 0, y1 = 0;
     for (unsigned r = 0; r < shown; ++r)
@@ -2292,7 +2652,6 @@ static bool hook_scan(void) {
         }
     if (x1 <= x0 || y1 <= y0) return false;
     s_hv = safir_rect_make((uint16_t)x0, (uint16_t)y0, (uint16_t)(x1 - x0), (uint16_t)(y1 - y0));
-    ++s_scan_no;
     const unsigned chars = collect_scan_words(res, shown);
     s_hook_view = true;
     s_no_text = false;
@@ -2300,9 +2659,230 @@ static bool hook_scan(void) {
     evlog("scan #%u: hooked text, %u rows, %u characters, %zu words (text #%u)", (unsigned)s_scan_no, shown, chars,
           s_scan_words.size(), (unsigned)seq);
     if (!s_dict_loaded) set_pill("Game text, dictionary not loaded");
-    else set_pill("Game text · %zu words · \uE0A3 OCR instead", s_scan_words.size());
+    else set_pill("Game text \xC2\xB7 %zu word%s", s_scan_words.size(), s_scan_words.size() == 1 ? "" : "s");
     s_entries_for = -1;
     if (!s_scan_words.empty()) select_word(0);
+    return true;
+}
+
+/* Hooked text cps[0..n) on grid g -> the game's glyph boxes -> scan words (this scan's
+ * number, s_scan_no). False: nothing could be laid out. */
+static bool hook_show(const SafirHookGeo &g, const uint32_t *cps, size_t n, u32 seq,
+                      const uint8_t *band_gray = nullptr, SafirRect band = { 0, 0, 0, 0 }, int band_sc = 1,
+                      int *refine_max_dx = nullptr) {
+    if (refine_max_dx) *refine_max_dx = 0;
+    s_prev_ocr_ok = false;
+    const unsigned shown = safir_hook_geo_layout(&g, cps, n, &s_ocr_res);
+    if (shown == 0) return false;
+    if (band_gray && g.wrap_w > 0)
+        (void)safir_hook_geo_refine_ex(&g, band_gray, band, band_sc, &s_ocr_res, refine_max_dx);
+    return hook_finish_layout(seq, shown);
+}
+
+/* Lay out the complete hook once. The visible rows follow the selection. */
+static int s_panel_offset = 0;
+static const s32 kPanelPitch = 28, kPanelLine = 34, kPanelChar = 28, kPanelFont = 26;
+static bool hook_show_panel(const uint32_t *cps, size_t n, u32 seq) {
+    const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+    const s32 px = (1280 - W) / 2;
+    SafirHookGeo g = {};
+    g.x0 = (int16_t)(px + kPad);
+    g.pitch16 = (int16_t)(kPanelPitch * 16);
+    g.line_h = (int16_t)kPanelLine;
+    g.char_h = (int16_t)kPanelChar;
+    g.cols = (int16_t)std::max<s32>(1, (W - 2 * kPad) / kPanelPitch - 1); /* leave 1 col for hanging punct */
+    g.wrap_w = 0;
+    /* Measure row count from a safe top margin first so long text isn't clipped below 720. */
+    g.y0 = (int16_t)(kPad + kPanelLine / 2);
+    s_prev_ocr_ok = false;
+    const unsigned total_rows = safir_hook_geo_layout(&g, cps, n, &s_ocr_res);
+    if (!total_rows || !hook_layout_complete(s_ocr_res, total_rows, cps, n)) return false;
+    const int max_rows = std::max(1, (H - 180 - 2 * kPad) / kPanelLine);
+    const int shown_rows = std::min<int>(total_rows, max_rows);
+    const int ph = shown_rows * kPanelLine + 2 * kPad;
+    const int top = 708 - ph;
+    if (!hook_finish_layout(seq, total_rows)) return false;
+    s_panel_offset = top;
+    s_hook_panel = true;
+    s_hp = safir_rect_make((uint16_t)px, (uint16_t)top, (uint16_t)W, (uint16_t)ph);
+    evlog("scan #%u: hooked text #%u in Safir's panel (hook_panel=1), %u/%u rows", (unsigned)s_scan_no,
+          (unsigned)seq, (unsigned)shown_rows, total_rows);
+    return true;
+}
+
+/* In a scan, before OCR: the screenshot jpeg against every saved grid for the hooked text.
+ * The bands go into the crop block (OCR has not used it yet). True: a grid showed the text
+ * and the hooked text is on screen now (no OCR needed). */
+static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work, size_t work_cap) {
+    static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
+    TextHookMeta meta = {};
+    const size_t n = hook_text_meta(cps, &meta);
+    if (n == 0) {
+        hook_trust_clear();
+        return false;
+    }
+    hook_geo_load();
+    if (s_hook_geo_n == 0) {
+        hook_trust_clear();
+        return false;
+    }
+    const SafirHookGeo mono_probe = {};
+    const bool short_text = safir_hook_geo_is_provisional(&mono_probe, cps, n) != 0;
+    const u64 t0 = armGetSystemTick();
+    SafirJpegTarget tg[SAFIR_HOOK_GEO_MAX];
+    int which[SAFIR_HOOK_GEO_MAX], nt = 0;
+    size_t used = 0;
+    bool skipped_unverified = false;
+    for (int i = 0; i < s_hook_geo_n; ++i) {
+        if (s_hook_geo_unverified[i] && !short_text) {
+            skipped_unverified = true;
+            continue;
+        }
+        const SafirRect band = safir_hook_geo_band(&s_hook_geos[i], cps, n, &s_ocr_res);
+        if (band.w == 0) continue;
+        const int sc = safir_hook_geo_scale(&s_hook_geos[i]);
+        const size_t bytes = (size_t)((band.w + sc - 1) / sc) * ((band.h + sc - 1) / sc);
+        if (used + bytes > work_cap) continue;
+        /* one JPEG pass decodes every band (outputs must not overlap) */
+        tg[nt] = SafirJpegTarget{ band, (uint8_t)sc, work + used };
+        which[nt++] = i;
+        used += (bytes + 15) & ~(size_t)15;
+    }
+    if (nt == 0) {
+        hook_trust_clear();
+        if (skipped_unverified) {
+            evlog("scan #%u: forcing OCR calibration on informative text #%u", (unsigned)s_scan_no,
+                  (unsigned)meta.seq);
+        }
+        return false;
+    }
+    const int rc = safir_jpeg_crop_multi(jpeg, jpeg_size, tg, (size_t)nt);
+    int best = -1, best_k = -1, best_score = -1000;
+    char note[96];
+    size_t nl = 0;
+    note[0] = '\0';
+    for (int k = 0; rc == 0 && k < nt; ++k) {
+        const int sc = safir_hook_geo_score(&s_hook_geos[which[k]], cps, n, tg[k].out, tg[k].rect, &s_ocr_res, nullptr);
+        if (nl < sizeof(note)) nl += (size_t)snprintf(note + nl, sizeof(note) - nl, "%s%d", k ? ", " : "", sc);
+        if (sc > best_score) { best_score = sc; best = which[k]; best_k = k; }
+    }
+    const u32 ms = ms_since(t0);
+    if (rc != 0 || best < 0 || best_score < SAFIR_HOOK_SCORE_PASS) {
+        hook_trust_clear();
+        evlog("scan #%u: hooked text #%u not on any of %d saved place%s (scores %s; decode %d, %u ms): %s",
+              (unsigned)s_scan_no, (unsigned)meta.seq, s_hook_geo_n, s_hook_geo_n == 1 ? "" : "s", note, rc, (unsigned)ms,
+              skipped_unverified ? "OCR (upgrade provisional)" : "OCR");
+        return false;
+    }
+    evlog("scan #%u: hooked text #%u on place %d (scores %s; %u ms)", (unsigned)s_scan_no, (unsigned)meta.seq, best + 1,
+          note, (unsigned)ms);
+    if (best > 0) { /* most recently seen first: the next open checks it first */
+        const SafirHookGeo g = s_hook_geos[best];
+        const bool unv = s_hook_geo_unverified[best];
+        const bool dsk = s_hook_geo_disk[best];
+        for (int i = best; i > 0; --i) {
+            s_hook_geos[i] = s_hook_geos[i - 1];
+            s_hook_geo_unverified[i] = s_hook_geo_unverified[i - 1];
+            s_hook_geo_disk[i] = s_hook_geo_disk[i - 1];
+        }
+        s_hook_geos[0] = g;
+        s_hook_geo_unverified[0] = unv;
+        s_hook_geo_disk[0] = dsk;
+    }
+    int refine_dx = 0;
+    if (!hook_show(s_hook_geos[0], cps, n, meta.seq, tg[best_k].out, tg[best_k].rect, tg[best_k].scale, &refine_dx)) {
+        hook_trust_clear();
+        return false;
+    }
+    s_hook_last_title = meta.title;
+    s_hook_last_session = meta.session_gen;
+    s_hook_last_seq = meta.seq;
+    if (!s_hook_geo_unverified[0] && !s_scan_words.empty() && refine_dx <= 12 &&
+        hook_layout_complete(s_ocr_res, s_ocr_res.line_count, cps, n)) {
+        s_hook_verified_ok = true;
+        s_hook_verified_title = meta.title;
+        s_hook_verified_session = meta.session_gen;
+        s_hook_verified_geo = s_hook_geos[0];
+        if ((unsigned)s_ocr_res.line_count > s_hook_verified_rows)
+            s_hook_verified_rows = (unsigned)s_ocr_res.line_count;
+        s_hook_direct_streak = 0;
+    } else {
+        if (refine_dx > 12)
+            evlog("scan #%u: direct-open trust withheld (refine_dx %d > 12)", (unsigned)s_scan_no, refine_dx);
+        hook_trust_clear();
+    }
+    return true;
+}
+
+static bool hook_try_direct_open(void) {
+    if (!s_scan_on_show || !s_hook_started || !s_dict_loaded || s_suggest_after_scan) return false;
+    if (s_restarting || s_unloading || !tsl::impl::isOverlayOpen()) return false;
+    if (!__atomic_load_n(&s_overlay_visible, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE) != s_hide_logged) return false;
+    const bool panel = s_hook_panel_cfg;
+    // A variable-width game font needs the same pixel refinement on every open.
+    if (!panel && (!s_hook_verified_ok || s_hook_verified_geo.wrap_w || s_hook_direct_streak >= 12)) return false;
+    if (!s_title_id) return false;
+    const u64 t0 = armGetSystemTick();
+    static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
+    TextHookMeta meta = {};
+    const size_t n = hook_text_meta(cps, &meta);
+    if (!n || !meta.attached || meta.title != s_title_id || !meta.session_gen) return false;
+    unsigned shown = 0;
+    if (!panel) {
+        if (meta.title != s_hook_verified_title || meta.session_gen != s_hook_verified_session ||
+            s_hook_geo_n <= 0 || s_hook_geo_unverified[0] || !hook_geo_eq(s_hook_verified_geo, s_hook_geos[0]))
+            return false;
+        if (meta.title == s_hook_last_title && meta.session_gen == s_hook_last_session && meta.seq == s_hook_last_seq)
+            return false;
+        if (!meta.last_ms || meta.now_ms < meta.last_ms) return false;
+        const u64 age = meta.now_ms - meta.last_ms;
+        if (age < 220 || age > 60000) return false;
+        s_prev_ocr_ok = false;
+        shown = safir_hook_geo_layout(&s_hook_verified_geo, cps, n, &s_ocr_res);
+        if (!shown || shown > s_hook_verified_rows || !hook_layout_complete(s_ocr_res, shown, cps, n)) return false;
+    }
+    ++s_scan_no;
+    evlog_hold(true);
+    const bool reuse = panel && s_hook_panel && s_hook_view && !s_pre_ready &&
+                       meta.title == s_hook_last_title && meta.session_gen == s_hook_last_session &&
+                       meta.seq == s_hook_last_seq && !s_scan_words.empty();
+    if (reuse) select_word(s_sel < 0 ? 0 : s_sel);
+    const bool ready = reuse || (panel ? hook_show_panel(cps, n, meta.seq) : hook_finish_layout(meta.seq, shown));
+    if (!ready || (!panel && s_scan_words.empty())) {
+        release_scan_state();
+        evlog_hold(false);
+        return false;
+    }
+    TextHookMeta meta2 = {};
+    (void)text_hook_snapshot_meta(nullptr, 0, &meta2);
+    if (!meta2.attached || meta2.title != meta.title || meta2.session_gen != meta.session_gen ||
+        meta2.seq != meta.seq || s_restarting || s_unloading || !tsl::impl::isOverlayOpen() ||
+        !__atomic_load_n(&s_overlay_visible, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE) != s_hide_logged) {
+        release_scan_state();
+        if (!meta2.attached || meta2.title != meta.title || meta2.session_gen != meta.session_gen) hook_trust_clear();
+        evlog_hold(false);
+        return false;
+    }
+    s_scan_on_show = false;
+    s_scan_is_on_show = false;
+    s_hook_check = false;
+    s_hook_check_now = false;
+    s_capture_countdown = 0;
+    s_capture_failures = 0;
+    s_no_text_retried = false;
+    s_pre_ready = false;
+    s_hook_last_title = meta.title;
+    s_hook_last_session = meta.session_gen;
+    s_hook_last_seq = meta.seq;
+    if (!panel) s_hook_direct_streak++;
+    s_last_scan_ms = ms_since(t0);
+    evlog("scan #%u: direct %s shown after %u ms (text #%u, gen %u, streak %u)", (unsigned)s_scan_no,
+          reuse ? "cached panel" : panel ? "hook panel" : "game text",
+          (unsigned)s_last_scan_ms, (unsigned)meta.seq, (unsigned)meta.session_gen, (unsigned)s_hook_direct_streak);
+    evlog_hold(false);
+    /* The state command can request a snapshot without delaying the first frame. */
     return true;
 }
 
@@ -2314,7 +2894,35 @@ public:
         mutexUnlock(&s_engine_mx);
     }
 
+    /* cmd file "shot": the frame just drawn, as it is in memory, for tools/compose_shot.py.
+     * Header (16 B, little-endian): "SFB1", fb width, fb height, layer x, y, w, h (vi units,
+     * 1920x1080), then fb width * height * 2 bytes of block-linear RGBA4444. */
+    static void save_shot(void) {
+        const void *fb = tsl::gfx::Renderer::drawingFramebuffer();
+        if (!fb) return;
+        FILE *f = fopen("sdmc:/switch/safir/shot.fb", "wb");
+        if (!f) return;
+        const u16 hd[6] = { tsl::cfg::FramebufferWidth, tsl::cfg::FramebufferHeight, tsl::cfg::LayerPosX,
+                            tsl::cfg::LayerPosY, tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
+        fwrite("SFB1", 1, 4, f);
+        fwrite(hd, sizeof(hd), 1, f);
+        fwrite(fb, 2, (size_t)tsl::cfg::FramebufferWidth * tsl::cfg::FramebufferHeight, f);
+        fclose(f);
+        evlog("shot: framebuffer %ux%u at %u,%u saved", hd[0], hd[1], hd[2], hd[3]);
+    }
+
     void draw_locked(tsl::gfx::Renderer *r) {
+        draw_frame(r);
+        /* Not while a scan is pending: then the layer is kept empty for the screenshot. */
+        static bool shot_pending = false;
+        if (text_hook_take_shot()) shot_pending = true;
+        if (shot_pending && s_capture_countdown == 0 && !s_scan_mid) {
+            shot_pending = false;
+            save_shot();
+        }
+    }
+
+    void draw_frame(tsl::gfx::Renderer *r) {
         r->clearScreen();
         s_pop_w = s_pop_h = 0;
         if (s_capture_countdown > 0) {
@@ -2330,6 +2938,9 @@ public:
             draw_editor(r);
         } else if (s_settings) {
             draw_settings(r);
+        } else if (s_card_preview && s_entry >= 0 && s_entry < (int)s_entries.size() &&
+                   s_sel >= 0 && s_sel < (int)s_scan_words.size()) {
+            draw_card(r);
         } else if (s_hook_view || (s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size())) {
             /* Hooked text and OCR alike: the word marked on the game's glyphs, the popup
              * beside its row (draw_popup, the older placement away from the text, is unused). */
@@ -2346,7 +2957,7 @@ public:
     virtual bool onTouch(tsl::elm::TouchEvent event, s32 currX, s32 currY, s32 prevX, s32 prevY, s32 initialX,
                          s32 initialY) override {
         (void)prevX; (void)prevY; (void)initialX; (void)initialY;
-        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings) return true;
+        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings || s_card_preview) return true;
         if (s_tutorial_page >= 0) { /* tap: next page */
             if (++s_tutorial_page >= kTutorialPages) finish_tutorial();
             return true;
@@ -2361,7 +2972,9 @@ public:
         int hit = -1;
         for (size_t i = 0; i < s_scan_words.size(); ++i) {
             const ScanWord &w = s_scan_words[i];
-            if (currX >= w.x0 - pad && currX <= w.x1 + pad && currY >= w.y0 - pad && currY <= w.y1 + pad) {
+            const int dy = s_hook_panel ? s_panel_offset : 0;
+            if (s_hook_panel && (w.y0 + dy < s_hp.y || w.y1 + dy > s_hp.y + s_hp.h)) continue;
+            if (currX >= w.x0 - pad && currX <= w.x1 + pad && currY >= w.y0 + dy - pad && currY <= w.y1 + dy + pad) {
                 hit = (int)i;
                 if (currX >= w.x0 && currX <= w.x1) break; /* prefer the box the finger is really in */
             }
@@ -2403,6 +3016,29 @@ private:
     }
 
     /* Settings list, top centre: one row per setting, the picked row highlighted. */
+    void draw_card(tsl::gfx::Renderer *r) {
+        const int W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
+        if (!move_layer(r, (1280 - W) / 2, (720 - H) / 2)) return;
+        const auto &e = s_entries[s_entry];
+        r->drawRect(0, 0, W, H, a(kBg));
+        auto line = [&](const std::string &str, int y, float size, tsl::Color color) {
+            const auto label = fit_text(r, str.c_str(), size, W - 2 * kPad);
+            r->drawString(label.c_str(), false, kPad, y, size, a(color));
+        };
+        line(std::string("Anki    ") + s_anki.deck + "  /  " + s_anki.model, 25, kBodyFont, kReading);
+        line(std::string(s_anki.front) + "    " + e.headword, 57, kHeadFont, kText);
+        line(std::string(s_anki.back) + "    " + e.reading, 83, kBodyFont, kReading);
+        const auto &gloss = s_layout.gloss;
+        for (int i = 0; i < (int)gloss.size() && 110 + i * kGlossLine <= H - 115; ++i)
+            line(gloss[i], 110 + i * kGlossLine, kGlossFont, kGloss);
+        if (s_card_sentence) draw_context(r, s_scan_words[s_sel], 0, H - 101, W);
+        else line("Sentence excluded", H - 78, kSmallFont, kDim);
+        const char *status = s_anki_job == ANKI_SEND ? "Sending..." : s_card_result[0] ? s_card_result :
+                             !s_anki.host[0] ? "X  Set up AnkiConnect on your PC" : "Ready to add";
+        line(status, H - 46, kSmallFont, kRule);
+        line("A add    Y sentence    X setup    B back", H - 14, kSmallFont, kText);
+    }
+
     void draw_settings(tsl::gfx::Renderer *r) {
         const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight;
         if (!move_layer(r, (1280 - W) / 2, 6)) return;
@@ -2410,6 +3046,21 @@ private:
         s32 y = 0;
         r->drawRect(0, 0, W, H, a(kBg));
         r->drawString("Safir settings", false, kPad, y + 26, kBodyFont, a(kAccent));
+        if (s_combo_edit) {
+            const auto combo = tsl::hlp::keysToComboString(s_combo_mask);
+            r->drawString(combo.empty() ? "Select at least one button" : combo.c_str(), false, kPad, 53,
+                          kSmallFont, a(kReading), W - 2 * kPad);
+            const int cell = (W - 2 * kPad) / 4;
+            for (int i = 0; i < 16; ++i) {
+                const int cx = kPad + i % 4 * cell, cy = 66 + i / 4 * 34;
+                if (s_combo_mask & kComboKeys[i]) r->drawRect(cx, cy, cell - 4, 31, a(kStrip));
+                if (i == s_combo_cursor) r->drawRect(cx, cy, 4, 31, a(kAccent));
+                std::string name = (s_combo_mask & kComboKeys[i] ? "+ " : "  ") + tsl::hlp::keysToComboString(kComboKeys[i]);
+                r->drawString(name.c_str(), false, cx + 8, cy + 22, kSmallFont, a(i == s_combo_cursor ? kReading : kText));
+            }
+            r->drawString("D-pad move   A toggle   X save   B cancel", false, kPad, H - 14, kSmallFont, a(kText));
+            return;
+        }
         /* The list scrolls: 14 rows do not fit in a 384 (or 256) px high popup. */
         const int shown = std::clamp((int)((H - 38 - 8 - 24 - 24) / row_h), 1, (int)SET_ROWS);
         const int first = std::clamp(s_set_row - shown / 2, 0, (int)SET_ROWS - shown);
@@ -2528,6 +3179,7 @@ private:
         }
         s32 cx = x + kPad;
         for (size_t i = b; i < e; ++i) {
+            if (cx + cw[i] > x + width - kPad) break;
             bool in_word = i >= a0 && i < a1;
             if (in_word) {
                 r->drawRect(cx, y + 3, cw[i], 26, a(kAccent));
@@ -2545,38 +3197,76 @@ private:
         const bool sel = s_sel >= 0 && s_sel < (int)s_scan_words.size();
         /* The anchor: the selected word's box, else the first hooked row. */
         s32 ax0 = s_hv.x, ax1 = s_hv.x + s_hv.w, ay0 = s_hv.y, ay1 = s_hv.y + std::min<s32>(s_hv.h, 48);
-        if (sel) {
+        if (s_hook_panel) { /* the layer stays on the whole panel */
+            const int visible = (s_hp.h - 2 * kPad) / kPanelLine;
+            const int first = sel ? std::clamp<int>((int)s_scan_words[s_sel].line - visible / 2, 0,
+                                                    std::max(0, (int)s_ocr_res.line_count - visible)) : 0;
+            s_panel_offset = (int)s_hp.y - first * kPanelLine;
+            ay0 = s_hp.y;
+            ay1 = s_hp.y + s_hp.h;
+        } else if (sel) {
             const ScanWord &w = s_scan_words[s_sel];
             ax0 = w.x0; ax1 = w.x1; ay0 = w.y0; ay1 = w.y1;
         }
         const bool above = (ay0 + ay1) / 2 > 360; /* popup and hints above the word */
-        const s32 lx_want = std::clamp<s32>((ax0 + ax1) / 2 - W / 2, 0, 1280 - W);
-        const s32 ly = std::clamp<s32>(above ? ay1 + 4 - H : ay0 - 4, 0, 720 - H);
+        const s32 my_pad = (!s_hook_panel && sel) ? std::max<s32>(4, (ay1 - ay0) / 8) : 4;
+        const s32 pad_top = my_pad + 2;
+        const s32 pad_bot = my_pad + 6;
+        const s32 lx_want = s_hook_panel ? (s32)s_hp.x : std::clamp<s32>((ax0 + ax1) / 2 - W / 2, 0, 1280 - W);
+        const s32 ly = s_hook_panel ? std::clamp<s32>(above ? s_hp.y + s_hp.h - H : s_hp.y, 0, 720 - H)
+                                    : std::clamp<s32>(above ? ay1 + pad_bot - H : ay0 - pad_top, 0, 720 - H);
         if (!move_layer(r, lx_want, ly)) return;
         const s32 lx = layer_x(), lyy = layer_y();
+        if (s_hook_panel) { /* Safir's own panel over the textbox, the hooked text on its grid */
+            r->drawRect(s_hp.x - lx, s_hp.y - lyy, s_hp.w, s_hp.h, a(kBg));
+            if (sel) {
+                const auto &w = s_scan_words[s_sel];
+                r->drawRect(w.x0 - lx, w.y0 + s_panel_offset - lyy - 1, w.x1 - w.x0, w.y1 - w.y0 + 2, a(kAccent));
+            }
+            for (unsigned li = 0; li < s_ocr_res.line_count; ++li)
+                for (u16 k = 0; k < s_ocr_res.lines[li].char_count; ++k) {
+                    const SafirCharBox &c = s_ocr_res.lines[li].chars[k];
+                    const int yy = c.screen_box.y + s_panel_offset;
+                    if (yy < s_hp.y || yy + c.screen_box.h > s_hp.y + s_hp.h) continue;
+                    char u8[5] = {};
+                    const u32 cp = c.codepoint;
+                    if (cp < 0x80) u8[0] = (char)cp;
+                    else if (cp < 0x800) { u8[0] = (char)(0xC0 | (cp >> 6)); u8[1] = (char)(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000) { u8[0] = (char)(0xE0 | (cp >> 12)); u8[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); u8[2] = (char)(0x80 | (cp & 0x3F)); }
+                    else { u8[0] = (char)(0xF0 | (cp >> 18)); u8[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); u8[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); u8[3] = (char)(0x80 | (cp & 0x3F)); }
+                    r->drawString(u8, false, c.screen_box.x - lx, yy - lyy + c.screen_box.h - 4, kPanelFont, a(kText));
+                }
+        }
         const s32 py = ay0 - lyy, ph_anchor = ay1 - ay0;
-        if (sel) {
+        if (sel && !s_hook_panel) {
             const ScanWord &w = s_scan_words[s_sel];
-            /* Outline and underline only: a fill blends with the empty layer, not with the
-             * game, so it hid the glyphs as a dark box (console 2026-12-07). */
-            /* Margin: the boxes come from a measured grid or OCR and can be a few pixels off the
-             * glyphs; the outline must enclose them (console 2026-12-07: glyphs stuck out). */
-            const s32 mx = std::max<s32>(4, (w.y1 - w.y0) / 6), my = std::max<s32>(4, (w.y1 - w.y0) / 8);
-            const s32 bx = w.x0 - lx - mx, by = w.y0 - lyy - my, bw = w.x1 - w.x0 + 2 * mx, bh = w.y1 - w.y0 + 2 * my;
+            const s32 mx = 1, my = 1;
+            const s32 bx0 = std::clamp<s32>(w.x0 - lx - mx, 0, W - 2);
+            const s32 bx1 = std::clamp<s32>(w.x1 - lx + mx, bx0 + 2, W);
+            const s32 by0 = std::clamp<s32>(w.y0 - lyy - my, 0, H - 6);
+            const s32 by1 = std::clamp<s32>(w.y1 - lyy + my, by0 + 2, H - 4);
+            const s32 bx = bx0, by = by0, bw = bx1 - bx0, bh = by1 - by0;
             r->drawRect(bx, by, bw, 2, a(kAccent));
             r->drawRect(bx, by + bh - 2, bw, 2, a(kAccent));
             r->drawRect(bx, by, 2, bh, a(kAccent));
             r->drawRect(bx + bw - 2, by, 2, bh, a(kAccent));
-            r->drawRect(bx, by + bh + 1, bw, 3, a(kAccent));
         }
-        /* Room beside the word's row, inside the layer. */
-        const s32 room = above ? py - 2 : H - (py + ph_anchor + 6);
+        /* Where the popup may start, in layer pixels: clear of all hooked rows and the textbox
+         * frame around them (margin m), else beside the word's own row. Console 2026-12-07: 6 px
+         * from the word's row covered the rows above it and Kanon's frame by about 8 px. */
+        const s32 m = s_hook_panel ? 12 : std::max<s32>(16, ph_anchor / 2);
+        const s32 far_edge = s_hook_panel ? ay0 - lyy - 4 : above ? std::min<s32>(ay0, s_hv.y) - m - lyy : std::max<s32>(ay1, s_hv.y + s_hv.h) + m - lyy;
+        const s32 near_edge = above ? py - pad_top : py + ph_anchor + pad_bot;
+        const s32 far_room = above ? far_edge : H - far_edge;
+        s32 fixed = 0, total = 0, max_lines = 0;
+        const EntryView *e = (s_popup && sel) ? popup_prepare(r, &fixed, &total, &max_lines) : nullptr;
+        const s32 need = (s_popup && sel) ? fixed + kGlossLine + 4 : 28;
+        const s32 edge = far_room >= need ? far_edge : near_edge;
+        const s32 room = above ? edge : H - edge;
         if (s_popup && sel) {
-            s32 fixed = 0, total = 0, max_lines = 0;
-            const EntryView *e = popup_prepare(r, &fixed, &total, &max_lines);
             s32 lines = std::min<s32>(total, std::max<s32>(1, (room - 4 - fixed) / kGlossLine));
             s32 ph = fixed + lines * kGlossLine;
-            s32 y = above ? py - 6 - ph : py + ph_anchor + 6;
+            s32 y = above ? edge - ph : edge;
             if (ph + 4 > room) { /* no room beside the word: over it */
                 lines = std::min<s32>(total, max_lines);
                 ph = std::min<s32>(H, fixed + lines * kGlossLine);
@@ -2585,12 +3275,28 @@ private:
             if (s_scroll > total - lines) s_scroll = std::max<s32>(0, total - lines);
             s_pop_x = lx; s_pop_y = lyy + y; s_pop_w = W; s_pop_h = ph;
             draw_popup_box(r, s_scan_words[s_sel], e, 0, y, ph, lines, total);
-        } else if (room >= 28) {
-            char hint[200];
-            snprintf(hint, sizeof(hint), "%s     word   rescan (OCR)   settings   back to game", s_pill);
-            const s32 hy = above ? py - 30 : py + ph_anchor + 6;
+        } else {
+            /* Button icons like the OCR view's hint (console 2026-12-08: plain words without
+             * icons read as a stray settings bar). With no room beside the text it goes over
+             * it, never missing. */
+            static const char kCtrls[] = "\uE07B\uE07C word  \uE0A3 OCR  \uE0A2 settings  \uE0A1 back to game";
+            static const char kCtrlsShort[] = "\uE07B\uE07C word  \uE0A3 OCR  \uE0A2 set  \uE0A1 back";
+            const s32 avail = W - 2 * kPad;
+            char hint[256];
+            snprintf(hint, sizeof(hint), "%s    %s", s_pill, kCtrls);
+            if (text_w(r, hint, kSmallFont) > avail) {
+                char prefix[sizeof(s_pill)];
+                snprintf(prefix, sizeof(prefix), "%s", s_pill);
+                if (char *sep = strstr(prefix, "  |  ")) *sep = '\0';
+                snprintf(hint, sizeof(hint), "%s   %s", prefix, kCtrls);
+                if (text_w(r, hint, kSmallFont) > avail) {
+                    snprintf(hint, sizeof(hint), "%s", kCtrls);
+                    if (text_w(r, hint, kSmallFont) > avail) snprintf(hint, sizeof(hint), "%s", kCtrlsShort);
+                }
+            }
+            const s32 hy = room >= 28 ? (above ? edge - 24 : edge) : (above ? 0 : H - 24);
             r->drawRect(0, hy, W, 24, a(kBg));
-            r->drawString(hint, false, kPad, hy + 17, kSmallFont, a(kDim), W - 2 * kPad);
+            r->drawString(hint, false, kPad, hy + 17, kSmallFont, a(kDim), avail);
         }
     }
 
@@ -2604,6 +3310,14 @@ private:
             s_layout.word = s_sel;
             s_layout.entry = s_entry;
             s_layout.width = W;
+            s_layout.pitch[0] = 0;
+            if (s_pitch && e) {
+                FILE *pf = fopen("sdmc:/switch/safir/pitch.bin", "rb");
+                if (pf) {
+                    safir_pitch_lookup(pf, e->headword.c_str(), e->reading.c_str(), s_layout.pitch, sizeof(s_layout.pitch));
+                    fclose(pf);
+                }
+            }
             s_layout.gloss = e ? wrap_measured(r, senses_on_lines(e->gloss), kGlossFont, W - 2 * kPad - 6)
                                : std::vector<std::string>{ "No dictionary entry." };
             s_layout.has_rule = e && (!e->rule.empty() || e->surface != e->headword);
@@ -2661,6 +3375,33 @@ private:
         draw_popup_box(r, w, e, x, y, ph, lines, total);
     }
 
+    /* Leave space between runs for the vertical stroke. Never draw a partial contour. */
+    bool draw_pitch(tsl::gfx::Renderer *r, const char *kana, s32 x, s32 cy, float font, int room) {
+        SafirPitchContour contour{};
+        if (!safir_pitch_contour(kana, s_layout.pitch, &contour)) return false;
+        const int width = text_w(r, kana, font) + 4 * contour.count;
+        if (width > room) return false;
+        const auto ink = a(kAccent);
+        const auto text = a(font == kHeadFont ? kText : kReading);
+        const int top = cy - (int)font - 2, bottom = cy + 4;
+        char run[256];
+        unsigned start = 0;
+        bool high = contour.first_high;
+        for (unsigned i = 0; i < contour.count; ++i) {
+            unsigned end = contour.end[i];
+            memcpy(run, kana + start, end - start);
+            run[end - start] = 0;
+            int advance = (int)r->drawString(run, false, x + 2, cy, font, text).first + 4;
+            r->drawRect(x, high ? top : bottom, advance, 2, ink);
+            x += advance;
+            if (i + 1 < contour.count || contour.final_drop)
+                r->drawRect(x - 2, top, 2, bottom - top + 2, ink);
+            start = end;
+            high = !high;
+        }
+        return true;
+    }
+
     /* The popup itself at layer position x, y: context strip, headword, glossary, footer. */
     void draw_popup_box(tsl::gfx::Renderer *r, const ScanWord &w, const EntryView *e, s32 x, s32 y, s32 ph, s32 lines,
                         s32 total) {
@@ -2671,12 +3412,22 @@ private:
 
         s32 cy = y + 32 + 8 + 28;
         const char *head = e ? e->headword.c_str() : w.surface.c_str();
-        s32 hx = x + kPad + text_w(r, head, kHeadFont) + 10;
-        r->drawString(head, false, x + kPad, cy, kHeadFont, a(kText));
-        if (e && !e->reading.empty()) r->drawString(e->reading.c_str(), false, hx, cy, kReadFont, a(kReading));
         char idx[24];
         snprintf(idx, sizeof(idx), "%d/%zu", e ? s_entry + 1 : 0, s_entries.size());
-        r->drawString(idx, false, x + W - kPad - text_w(r, idx, kSmallFont), cy - 8, kSmallFont, a(kDim));
+        const int right = x + W - kPad - text_w(r, idx, kSmallFont);
+        r->drawString(idx, false, right, cy - 8, kSmallFont, a(kDim));
+        const int avail = right - x - kPad - 12;
+        const bool reading = e && !e->reading.empty() && e->reading != head;
+        const auto title = fit_text(r, head, kHeadFont, reading ? avail * 3 / 5 : avail);
+        if (reading || !draw_pitch(r, head, x + kPad, cy, kHeadFont, avail))
+            r->drawString(title.c_str(), false, x + kPad, cy, kHeadFont, a(kText));
+        if (reading) {
+            int used = text_w(r, title.c_str(), kHeadFont) + 10;
+            if (!draw_pitch(r, e->reading.c_str(), x + kPad + used, cy, kReadFont, avail - used)) {
+                const auto rd = fit_text(r, e->reading.c_str(), kReadFont, avail - used);
+                r->drawString(rd.c_str(), false, x + kPad + used, cy, kReadFont, a(kReading));
+            }
+        }
         cy += 6;
         if (s_layout.has_rule) {
             std::string line = e->surface;
@@ -2707,15 +3458,20 @@ private:
         s32 fy = y + ph - 9;
         char hint[160];
         snprintf(hint, sizeof(hint), " entry    word    scroll    rescan    close    Anki");
-        r->drawString(hint, false, x + kPad, fy, kSmallFont, a(kDim));
         char pos[24];
         snprintf(pos, sizeof(pos), "word %d/%zu", s_sel + 1, s_scan_words.size());
-        r->drawString(pos, false, x + W - kPad - text_w(r, pos, kSmallFont), fy, kSmallFont, a(kDim));
+        const int pos_w = text_w(r, pos, kSmallFont);
+        if (text_w(r, hint, kSmallFont) > W - 2 * kPad - pos_w - 8)
+            snprintf(hint, sizeof(hint), "L/R entry   D-pad word   B close   - Anki");
+        r->drawString(hint, false, x + kPad, fy, kSmallFont, a(kDim), W - 2 * kPad - pos_w - 8);
+        r->drawString(pos, false, x + W - kPad - pos_w, fy, kSmallFont, a(kDim));
     }
 };
 
 static void release_scan_state(void) {
+    s_card_preview = false;
     s_hook_view = false;
+    s_hook_panel = false;
     s_line_box_n = 0;
     std::vector<ScanWord>().swap(s_scan_words);
     std::vector<std::vector<uint32_t>>().swap(s_scan_lines);
@@ -2790,7 +3546,22 @@ public:
     }
 
     void update_locked() {
+        if (!s_hook_started) text_hook_poll_cmd(restart_self, cmd_unload_self);
         if (text_hook_take_reload()) reload_config_live();
+        if (text_hook_take_state()) write_state_file();
+        static u64 s_deferred_key = 0;
+        s_deferred_key |= text_hook_take_key();
+        if (!tsl::Overlay::get()->fadeAnimationPlaying()) {
+            if (text_hook_take_hide()) {
+                s_deferred_key = 0;
+                tsl::Overlay::get()->hide();
+                return;
+            }
+            if (s_deferred_key != 0 && ((s_deferred_key & HidNpadButton_B) || (s_capture_countdown == 0 && !s_scan_mid))) {
+                tsl::impl::injectKeyFromThread(s_deferred_key);
+                s_deferred_key = 0;
+            }
+        }
         if (s_scan_mid) { /* the "Scanning..." frame is on screen: decode, OCR, dictionary */
             run_scan_finish();
             after_scan();
@@ -2814,8 +3585,9 @@ public:
          * it counts from 100 ms only after an onHide; without one it must be 2 s. */
         static bool s_hidden_since_scan = false;
         const u64 now = armGetSystemTick();
-        if (s_hide_count != s_hide_logged) {
-            s_hide_logged = s_hide_count;
+        const u32 hide_now = __atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE);
+        if (hide_now != s_hide_logged) {
+            s_hide_logged = hide_now;
             s_hidden_since_scan = true;
             evlog("onHide #%u seen by update()", (unsigned)s_hide_logged);
         }
@@ -2831,13 +3603,17 @@ public:
             load_assets_if_needed();
         }
         hook_log_status();
+        if (s_scan_on_show && !s_scan_on_open_cfg) {
+            evlog("scan on show: off (scan_on_open=0)");
+            s_scan_on_show = false;
+        }
         if (s_scan_on_show && s_hook_started) {
-            /* Text hooks: the game's own text, no screenshot. */
+            /* Text hooks: the scan below checks the saved grids before it runs OCR. */
             refresh_game_region();
-            if (hook_scan()) {
-                s_scan_on_show = false;
-                s_capture_countdown = 0;
-                s_scan_is_on_show = false;
+            s_hook_check = !s_hook_panel_cfg && hook_check_wanted();
+            if (hook_try_direct_open()) {
+                s_last_update_end = armGetSystemTick();
+                return;
             }
         }
         if (s_scan_on_show && s_instant && s_pre_ready && !s_scan_words.empty()) {
@@ -2849,6 +3625,9 @@ public:
                 evlog("scan on show: instant result of scan #%u (poll %llu ms old)", (unsigned)s_scan_no,
                       (unsigned long long)(t - s_pre.last_poll_ms));
                 s_scan_on_show = false;
+                s_scan_is_on_show = false;
+                s_hook_check = false;
+                s_hook_check_now = false;
                 s_capture_countdown = 0;
                 s_entries.clear();
                 s_entries_for = -1;
@@ -2937,6 +3716,7 @@ public:
                 }
             }
         }
+        write_state_file();
         s_last_update_end = armGetSystemTick();
     }
 
@@ -3005,6 +3785,38 @@ public:
             if (dx || dy || dw || dh) editor_nudge(dx, dy, dw, dh);
             return true;
         }
+        if (s_card_preview) {
+            if (keysDown & HidNpadButton_B) s_card_preview = false;
+            else if (s_anki_job == ANKI_IDLE) {
+                if ((keysDown & HidNpadButton_X) || ((keysDown & HidNpadButton_A) && !s_anki.host[0])) {
+                    s_card_preview = false;
+                    s_settings = true;
+                    s_set_row = s_anki.host[0] ? SET_ANKI_DECK : SET_ANKI;
+                    snprintf(s_set_note, sizeof(s_set_note), "A loads options. Left/right selects. Minus previews.");
+                } else if (keysDown & HidNpadButton_Y) s_card_sentence = !s_card_sentence;
+                else if ((keysDown & HidNpadButton_A) && s_entry >= 0 && s_entry < (int)s_entries.size() &&
+                         s_sel >= 0 && s_sel < (int)s_scan_words.size()) add_to_anki();
+            }
+            return true;
+        }
+        if (s_settings && s_combo_edit) {
+            if (keysDown & HidNpadButton_B) s_combo_edit = false;
+            else if (keysDown & HidNpadButton_A) s_combo_mask ^= kComboKeys[s_combo_cursor];
+            else if ((keysDown & HidNpadButton_X) && s_combo_mask) {
+                auto combo = tsl::hlp::keysToComboString(s_combo_mask);
+                if (combo.size() < sizeof(s_scan_combo_name)) {
+                    copy_utf8_trunc(s_scan_combo_name, sizeof(s_scan_combo_name), combo.c_str());
+                    __atomic_store_n(&tsl::cfg::extraLaunchCombo, s_combo_mask, __ATOMIC_RELEASE);
+                    save_config(s_scan_combo_name);
+                    s_combo_edit = false;
+                    snprintf(s_set_note, sizeof(s_set_note), "Scan buttons saved.");
+                }
+            } else if (keysDown & HidNpadButton_AnyRight) s_combo_cursor = (s_combo_cursor + 1) % 16;
+            else if (keysDown & HidNpadButton_AnyLeft) s_combo_cursor = (s_combo_cursor + 15) % 16;
+            else if (keysDown & HidNpadButton_AnyUp) s_combo_cursor = (s_combo_cursor + 12) % 16;
+            else if (keysDown & HidNpadButton_AnyDown) s_combo_cursor = (s_combo_cursor + 4) % 16;
+            return true;
+        }
         if (s_settings) {
             if (keysDown & (HidNpadButton_B | HidNpadButton_X)) { s_settings = false; return true; }
             if (keysDown & HidNpadButton_AnyDown) s_set_row = (s_set_row + 1) % SET_ROWS;
@@ -3027,10 +3839,11 @@ public:
             tsl::Overlay::get()->hide();
             return true;
         }
-        if (keysDown & HidNpadButton_Y) { s_capture_failures = 0; start_scan(); return true; }
+        if (keysDown & HidNpadButton_Y) { s_hook_check = false; s_capture_failures = 0; start_scan(); return true; }
         if ((keysDown & HidNpadButton_Minus) && s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size() &&
             s_entry >= 0 && s_entry < (int)s_entries.size()) {
-            add_to_anki();
+            s_card_preview = true;
+            s_card_result[0] = 0;
             return true;
         }
         if (keysDown & HidNpadButton_Plus) {
@@ -3114,7 +3927,7 @@ public:
             s_hook_arena = malloc(SAFIR_JS_ARENA_BYTES);
             TextHookCfg hc = { s_hook_arena, SAFIR_JS_ARENA_BYTES, "sdmc:/switch/safir/hooks/", hook_alloc, hook_release,
                                s_hook_any_version ? 1 : 0, s_fix_download ? 1 : 0, s_fix_report ? 1 : 0,
-                               restart_self };
+                               restart_self, cmd_show_self, cmd_unload_self, cmd_is_open };
             if (s_hook_arena && text_hook_start(&hc) == 0) {
                 s_hook_started = true;
             } else {
@@ -3140,6 +3953,7 @@ public:
         evlog("%s", s_ocr_model_note);
         evlog("caps:sc at start: %s (rc=0x%x)", R_SUCCEEDED(caps_rc) ? "open" : "failed", (unsigned)caps_rc);
         evlog("text hooks %s", s_hook_started ? "started" : !s_hook_on ? "off (config)" : s_hook_low_mem ? "off: memory" : "off: could not start");
+        write_state_file();
     }
 
     virtual void exitServices() override {
@@ -3149,6 +3963,7 @@ public:
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
         if (s_restarting) evlog("cmd file: restart, safir.ovl loads again");
+        else if (s_unloading) evlog("cmd file: unload, exiting");
         text_hook_stop();             /* the game's instructions back, detached, joined */
         free(s_hook_arena);
         s_hook_arena = nullptr;
@@ -3174,11 +3989,14 @@ public:
     }
 
     virtual void onShow() override {
-        if (s_restarting) return; /* shown for one frame only, to exit */
+        if (s_restarting || s_unloading) return; /* shown for one frame only, to exit */
         ::requestForeground(true);
+        __atomic_store_n(&s_overlay_visible, 1, __ATOMIC_RELEASE);
         s_pre_fg = true;            /* the instant-scan thread stands down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
         s_settings = false;
+        s_card_preview = false;
+        s_combo_edit = false;
         if (s_suggest_after_scan) { /* "Find the textbox" did not finish: back to the saved box */
             s_suggest_after_scan = false;
             s_region_known = false;
@@ -3188,9 +4006,10 @@ public:
     }
 
     virtual void onHide() override {
+        __atomic_store_n(&s_overlay_visible, 0, __ATOMIC_RELEASE);
         ::requestForeground(false);
         s_pre_fg = false;
-        s_hide_count = s_hide_count + 1; /* may run on libtesla's input thread: no file I/O here */
+        __atomic_add_fetch(&s_hide_count, 1, __ATOMIC_SEQ_CST); /* may run on libtesla's input thread: no file I/O here */
     }
 
     virtual std::unique_ptr<tsl::Gui> loadInitialGui() override {
