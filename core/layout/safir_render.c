@@ -448,7 +448,7 @@ void safir_fb_draw_popup_card(uint8_t *fb, uint16_t fb_w, uint16_t fb_h,
     /* 7. Deinflection rule pill / badge if word was inflected */
     if (lookup->deinflect_rule[0] != '\0') {
         char tag[64];
-        snprintf(tag, sizeof(tag), "[%s]", lookup->deinflect_rule);
+        snprintf(tag, sizeof(tag), "[%.61s]", lookup->deinflect_rule); /* 61 + "[]" + NUL = 64 */
         safir_fb_draw_string(fb, fb_w, fb_h, pad_x, cur_y, tag, 255, 180, 60, 240, 1);
         cur_y += 16;
     }
