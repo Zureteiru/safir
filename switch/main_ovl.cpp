@@ -2835,8 +2835,11 @@ static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work,
 }
 
 static bool hook_try_direct_open(void) {
-    if (!s_scan_on_show || !s_hook_started || !s_dict_loaded || s_suggest_after_scan) return false;
+    if (!s_scan_on_show || !s_hook_started || s_suggest_after_scan) return false;
     if (s_restarting || s_unloading || !tsl::impl::isOverlayOpen()) return false;
+    // The dictionary loads lazily inside an OCR scan; the first hooked open must not need one.
+    if (!s_dict_loaded) load_dictionary();
+    if (!s_dict_loaded) return false;
     if (!__atomic_load_n(&s_overlay_visible, __ATOMIC_ACQUIRE)) return false;
     if (__atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE) != s_hide_logged) return false;
     const bool panel = s_hook_panel_cfg;
@@ -2847,7 +2850,10 @@ static bool hook_try_direct_open(void) {
     static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
     TextHookMeta meta = {};
     const size_t n = hook_text_meta(cps, &meta);
-    if (!n || !meta.attached || meta.title != s_title_id || !meta.session_gen) return false;
+    if (!n || !meta.attached || meta.title != s_title_id || !meta.session_gen) {
+        if (panel) evlog("hook open: no hooked line yet (attached %d, %u chars), using OCR", meta.attached ? 1 : 0, (unsigned)n);
+        return false;
+    }
     unsigned shown = 0;
     if (!panel) {
         if (meta.title != s_hook_verified_title || meta.session_gen != s_hook_verified_session ||
