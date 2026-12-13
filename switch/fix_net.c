@@ -5,6 +5,7 @@
 
 #include <switch.h>
 
+#include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -32,6 +33,9 @@ static int http(const char *request, size_t req_len, char *buf, size_t cap, char
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
+    /* libnx opens sfdnsres through sm on every lookup; libtesla closed its sm session after
+     * initServices(), so without this every lookup fails (EAI_SYSTEM, errno EFAULT). */
+    const bool sm_ok = R_SUCCEEDED(smInitialize());
     int gai = getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai);
     if (gai != 0 || !ai) { /* once more: the first lookup after a game start can fail while the network wakes */
         if (ai) freeaddrinfo(ai);
@@ -39,8 +43,11 @@ static int http(const char *request, size_t req_len, char *buf, size_t cap, char
         svcSleepThread(500000000ULL);
         gai = getaddrinfo(SAFIR_FIX_HOST, "80", &hints, &ai);
     }
+    const int lookup_errno = errno;
+    if (sm_ok) smExit();
     if (gai != 0 || !ai) {
-        snprintf(note, note_cap, "fix server: name lookup failed");
+        if (ai) freeaddrinfo(ai);
+        snprintf(note, note_cap, "fix server: name lookup failed (%d, errno %d)", gai, lookup_errno);
         return -1;
     }
     const int s = socket(AF_INET, SOCK_STREAM, 0);
