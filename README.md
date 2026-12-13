@@ -25,15 +25,13 @@ Use Atmosphère with an overlay loader such as nx-ovlloader and Tesla Menu or Ul
 
 1. Extract **safir-v0.4-sd.zip** to the SD root. Merge the `switch` folder. The ZIP includes the models, hooks, dictionaries and pitch data. It leaves your configuration in place.
 2. Restart the console and launch **Safir** once from the overlay menu. Choose **B** at the dictionary prompt to use the included files offline.
-3. Return to the game and press **ZL+ZR**. Use the **D-pad** to select a word, **A** to open its entry, **Y** to rescan and **B** to go back.
+3. Return to the game and press **ZL+ZR**. Use the **D-pad** to select a word and see its entry. **A** toggles the popup, **Y** rescans and **B** goes back.
 
-## Privacy and connections
+## Offline reading
 
-**No FTP, PC or internet connection is required for reading.** Safir runs OCR, text hooks and lookups on the Switch. It runs no listening server, accepts no command files and sends no telemetry or hook reports. Automatic hook downloads, diagnostic logs, code dumps and saved scan images are disabled in v0.4 even if old settings enabled them. Settings and per-game textbox calibration stay on the SD card. Upgrading leaves older files untouched.
+OCR, text hooks, dictionary lookups and pitch accent work offline on the Switch. The SD package includes all the data you need to read.
 
-- **Manual updates** contact a read-only Cloudflare mirror of GitHub release files only when you confirm a download. The requests contain no game ID, screenshots or reading text. The mirror uses plain HTTP. Safir checks signatures and file hashes before installation. Network providers can see normal connection metadata such as your IP address.
-- **Optional AnkiConnect** contacts your LAN when you ask Safir to find Anki, load setup details or send a card. Previewing a card stays local. Adding it sends the fields described below to your configured PC. Use a trusted network.
-- **Existing FTP users** can disable any separate FTP or remote-control sysmodule they installed for testing. Safir neither installs nor manages those services.
+Safir connects to the download mirror when you confirm an app or dictionary update. It verifies the signature and file hashes before installing. If you use AnkiConnect, Safir uses your local network to find Anki, load deck and field options, or send a card on request. Previewing a card works offline.
 
 ## Reader controls
 
@@ -43,7 +41,7 @@ At the first-use prompt, **A** downloads the latest signed Safir dictionary pack
 
 - **Instant hook textbox** → **Safir** shows the latest text from an attached game hook in a separate panel. It skips screen capture when the text fits and reuses the selection on repeated opens. **Game** keeps the selection over the game’s glyphs. Press **Y** for a fresh OCR scan.
 - **Scan buttons** opens a picker. Move with the D-pad, toggle buttons with **A**, save with **X**, or cancel with **B**. A single button opens the overlay and keeps its usual function inside it. The default is **ZL+ZR**.
-- **Pitch accent** draws a line above high kana and below low kana. A step down at the right edge marks a drop after the word. For example, できる goes low, high, low. Click the right stick (**R3**) to cycle through alternatives. Safir skips missing or oversized contours. The index combines [Kanjium](https://github.com/mifunetoshiro/kanjium) and [UniDic-CWJ](https://clrd.ninjal.ac.jp/unidic/en/back_number_en.html) by spelling and reading. It describes dictionary forms, not sentence intonation.
+- **Pitch accent** works with both OCR and text hooks. It draws a line above high kana and below low kana. A step down at the right edge marks a drop after the word. For example, できる goes low, high, low. Click the right stick (**R3**) to cycle through alternatives. Safir skips missing or oversized contours. The index combines [Kanjium](https://github.com/mifunetoshiro/kanjium) and [UniDic-CWJ](https://clrd.ninjal.ac.jp/unidic/en/back_number_en.html) by spelling and reading. It describes dictionary forms, not sentence intonation.
 - **OCR model** → **Large** requires extra loader memory, a dedicated model block and Instant scan off. Restart Safir to apply it. Safir falls back to Auto if the model or space is unavailable. The active model appears in Settings.
 
 ### Add pitch dictionaries to a personal build
