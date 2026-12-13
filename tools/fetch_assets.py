@@ -34,6 +34,8 @@ ASSETS = [
      "864bbd196d5bc5d3a7bd7918cf7274b3503dfe65d440017ef0781ea7e7ba37d2"),
     (".cache/models/VOCR6.2_N_w8g2.vocr", VOCR + "VOCR6.2_N_w8g2.vocr",
      "107cf084cc0c1a3a61ce4c3f9b9cf6b31d6dff80f0a1bdb94afd3f7ee9ae3bc9"),
+    (".cache/models/VOCR6.2_L_w8_2l.vocr", VOCR + "VOCR6.2_L_w8_2l.vocr",
+     "65310013e8f990886e4e8097b2fe55eb98cdf082d7193eea510601fc0ac26c82"),
     (".cache/models/textspot8_t64n8c16_w8.vtsp",
      "https://github.com/bee-san/vita-vn-ocr/releases/download/v0.3.10-textspot8.1/textspot8_t64n8c16_w8.vtsp",
      "e129d41adfa02c658a7d13d6f98064e6ab6ce9a2bc8c7a56da700a21357b5e1c"),

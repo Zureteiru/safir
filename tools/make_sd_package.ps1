@@ -28,6 +28,11 @@ function Sync-File($src, $dst) {
 }
 Sync-File dist\safir.ovl "$pkg\switch\.overlays\safir.ovl"
 Sync-File dist\dict.bin "$pkg\switch\safir\dict.bin"
+python tools/build_pitch.py
+if ($LASTEXITCODE) { throw "Pitch index build failed" }
+Sync-File .cache\models\VOCR6.2_L_w8_2l.vocr "$pkg\switch\safir\VOCR6.2_L_w8_2l.vocr"
+Sync-File dist\pitch.bin "$pkg\switch\safir\pitch.bin"
+Sync-File tools\pitch-license.txt "$pkg\switch\safir\pitch-license.txt"
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"
@@ -46,7 +51,7 @@ scan_combo=ZL+ZR
 ; Popup width in screen pixels: auto (widest that fits in memory) or 480-1024.
 ; The popup is drawn 1:1 (sharp); 384 px tall. 640 = 0.98 MB, 768 = 1.18 MB.
 popup_width=auto
-; OCR model: auto (Normal when the overlay memory has room, else Small), small or normal.
+; OCR model: auto (Normal when the overlay memory has room, else Small), small, normal or large. Large needs extra loader memory.
 ; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.
 ocr_model=auto
 ; Line finder: textspot8 (trained spotter, reads small two-line panels) or classic.
@@ -61,6 +66,10 @@ save_scans=0
 ; 1: text hooks. For games with a script in sdmc:/switch/safir/hooks/ Safir reads the text
 ; from the game itself, so opening it shows the words at once. Uses ~230 KB. Off with cheats.
 text_hook=1
+; Show hooked dialogue directly in Safir's own textbox.
+hook_panel=0
+; Display pitch downstep numbers next to the reading.
+pitch_accent=0
 
 "@
 $cfgPath = Join-Path (Get-Location) "$pkg\config\safir\config.ini"

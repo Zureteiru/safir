@@ -1,0 +1,6 @@
+Safir pitch.bin is adapted from Kanjium by Mifunetoshiro.
+https://github.com/mifunetoshiro/kanjium/blob/9ebca4589565c696e7c39e089e2e928ad65f678c/data/source_files/raw/accents.txt
+The data is indexed by spelling and reading. Alternate downstep positions
+are merged and part-of-speech labels omitted.
+Licensed under Creative Commons Attribution-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-sa/4.0/
