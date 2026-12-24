@@ -6,8 +6,9 @@
 //   node build_hook_scripts.js <scripts checkout> [out dir, default ../../assets/hooks] [commit]
 //          [--luna <LunaTranslator checkout> <its commit>]
 //
-// --luna adds scripts for the titles 0xDC00 has none for, from LunaHook's Switch table
-// (lunahook_import.js; src/NativeImpl/LunaHook/LunaHook/emulators/yuzu_1.cpp in the checkout).
+// --luna adds scripts for the titles and game versions 0xDC00 has none for, from LunaHook's Switch
+// table (lunahook_import.js and lunahook_ports.js; src/NativeImpl/LunaHook/LunaHook/emulators/
+// yuzu_1.cpp in the checkout).
 //
 // Get the scripts with: git clone https://github.com/0xDC00/scripts && git -C scripts checkout <commit>
 // The commit Safir ships is in assets/hooks/index.txt.
@@ -16,6 +17,9 @@ const fs = require('fs');
 const path = require('path');
 const babel = require('@babel/core');
 
+
+// LunaHook's MAGES character tables, in its checkout.
+const CHARSETS = 'src/NativeImpl/LunaHook/LunaHook/resource/mages';
 
 // Libraries the Switch scripts require (libYuzu is replaced by the prelude).
 const LIBS = ['libPCMAGES.js', 'libPCAtlus.js', 'libHelperEncoding.js'];
@@ -126,6 +130,20 @@ const BIG_ARENA = {
   'NS_0100A9501759E000_MAGES_Famicom_Tantei_Club_Emio.js': 384, // 128 KB charset string in the source
 };
 
+// True when a script hooks a version only by Ryujinx's code hashes (H0123456789abcdef: handler):
+// the console has no use for those.
+function hashOnly(source, ver) {
+  const src = source.replace(/\/\/[^\n]*/g, '');
+  const at = new RegExp('[\'"]' + ver.replace(/\./g, '\\.') + '[\'"]\\s*:\\s*\\{').exec(src);
+  if (!at) return false;
+  let depth = 1;
+  let i = at.index + at[0].length;
+  const from = i;
+  for (; i < src.length && depth; i++) depth += src[i] === '{' ? 1 : src[i] === '}' ? -1 : 0;
+  const block = src.slice(from, i);
+  return /\bH[0-9a-f]{16}\b/i.test(block) && !/0x[0-9a-f]+/i.test(block.replace(/bind_\([^)]*\)/g, ''));
+}
+
 function safeName(f) { return f.replace(/[^A-Za-z0-9._-]/g, '_'); } // same rule as require() in prelude.js
 
 // One script per title: a Japanese variant first, never an English/Chinese one.
@@ -168,17 +186,31 @@ function main() {
     if (!byTitle.has(tid) || rank(f) < rank(byTitle.get(tid))) byTitle.set(tid, safeName(f));
   }
   let lunaNote = '';
+  const more = new Map(); // title -> [' <script> ver=<version>'] for versions its script does not have
   if (luna) {
     const { generate } = require('./lunahook_import.js');
-    const cpp = fs.readFileSync(path.join(luna[0], 'src/NativeImpl/LunaHook/LunaHook/emulators/yuzu_1.cpp'), 'utf8');
-    const r = generate(cpp.replace(/\r\n/g, '\n'), luna[1], (tid) => byTitle.has(tid));
+    const read = (f) => fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
+    const raw = new Map(files.map((f) => [safeName(f), f]));
+    const own = (tid) => {
+      if (!byTitle.has(tid)) return null;
+      const code = read(path.join(outDir, byTitle.get(tid)));
+      const source = read(path.join(srcDir, raw.get(byTitle.get(tid))));
+      const table = [...new Set([...code.matchAll(/['"](\d+\.\d+(?:\.\d+)?)['"]/g)].map((x) => x[1]))];
+      return { versions: table.filter((v) => !hashOnly(source, v)), table: table.length > 0, source };
+    };
+    const template = (prefix) => read(path.join(srcDir, files.find((f) => f.startsWith(prefix))));
+    const charsets = (n) => read(path.join(luna[0], CHARSETS, 'charset_' + n + '.txt')).replace(/[\r\n]/g, '');
+    const cpp = read(path.join(luna[0], 'src/NativeImpl/LunaHook/LunaHook/emulators/yuzu_1.cpp'));
+    const r = generate(cpp.replace(/\r\n/g, '\n'), luna[1], own, template, charsets);
+    let extra = 0;
     for (const sc of r.scripts) {
       fs.writeFileSync(path.join(outDir, sc.file), toEs5(sc.code, sc.file));
-      byTitle.set(sc.tid, sc.file);
+      if (sc.versions) { more.set(sc.tid, sc.versions.map((v) => ' ' + sc.file + ' ver=' + v)); extra++; }
+      else byTitle.set(sc.tid, sc.file);
     }
     const st = r.stats;
-    console.log('lunahook: ' + st.entries + ' entries, ' + st.taken + ' usable (' + st.badFilter + ' filters and ' + st.custom +
-                ' custom readers left out), ' + r.scripts.length + ' new titles');
+    console.log('lunahook: ' + st.entries + ' entries, ' + st.taken + ' simple, ' + st.ported + ' by hand (' + st.badFilter + ' filters and ' +
+                st.custom + ' custom readers left out), ' + (r.scripts.length - extra) + ' new titles, ' + extra + ' titles with more versions');
     lunaNote = '# + LunaHook (NS_*_LH_*.js): https://github.com/HIllya51/LunaTranslator @ ' + luna[1] + ' (GPL-3.0).';
   }
   fs.copyFileSync(path.join(__dirname, 'prelude.js'), path.join(outDir, '_prelude.js'));
@@ -187,7 +219,10 @@ function main() {
     '# https://github.com/0xDC00/scripts @ ' + commit + ' (MIT License, see LICENSE-0xDC00.txt).',
   ];
   if (lunaNote) lines.push(lunaNote);
-  for (const [tid, f] of [...byTitle.entries()].sort()) lines.push(tid + ' ' + f + (BIG_ARENA[f] ? ' arena=' + BIG_ARENA[f] : ''));
+  for (const [tid, f] of [...byTitle.entries()].sort()) { // the plain line first: Safir 0.4 and older read only that one
+    lines.push(tid + ' ' + f + (BIG_ARENA[f] ? ' arena=' + BIG_ARENA[f] : ''));
+    for (const x of more.get(tid) || []) lines.push(tid + x);
+  }
   fs.writeFileSync(path.join(outDir, 'index.txt'), lines.join('\n') + '\n');
   console.log('scripts: ' + files.length + ', titles: ' + byTitle.size + ', failed: ' + failed + ' -> ' + outDir);
 }
