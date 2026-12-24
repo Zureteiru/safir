@@ -67,7 +67,8 @@ SafirHookEvent safir_hook_engine_exception(SafirHookEngine *e, uint64_t thread_i
             SafirHookBp *bp = &e->bp[i];
             if (bp->step_tid == 0 || bp->step_tid != thread_id) continue;
             bp->step_tid = 0;
-            if (write_u32(e, bp->addr, SAFIR_HOOK_BRK_A64) == 0) bp->armed = 1;
+            if (bp->rest_until) { /* it rests: safir_hook_engine_wake() puts the break back */ }
+            else if (write_u32(e, bp->addr, SAFIR_HOOK_BRK_A64) == 0) bp->armed = 1;
             else e->lost++;
             e->steps++;
             if (bp_out) *bp_out = (int)i;
@@ -83,14 +84,47 @@ void safir_hook_engine_restore_all(SafirHookEngine *e) {
         if (bp->armed && write_u32(e, bp->addr, bp->orig) == 0) bp->armed = 0;
         bp->step_tid = 0;
         bp->rearm = 0;
+        bp->rest_until = 0;
     }
+}
+
+bool safir_hook_engine_busy(SafirHookEngine *e, int bp, uint64_t now_ms) {
+    if (bp < 0 || (unsigned)bp >= e->n) return false;
+    SafirHookBp *b = &e->bp[bp];
+    if (now_ms - b->since >= SAFIR_HOOK_BUSY_MS) { /* a whole window with few hits: calm */
+        b->rest_ms = 0;
+        b->hot = 0;
+        b->since = now_ms;
+    }
+    if (++b->hot < SAFIR_HOOK_BUSY_HITS) return false;
+    b->rest_ms = (uint16_t)(!b->rest_ms ? SAFIR_HOOK_REST_MS
+                            : b->rest_ms * 2 > SAFIR_HOOK_REST_MAX_MS ? SAFIR_HOOK_REST_MAX_MS : b->rest_ms * 2);
+    b->hot = 0;
+    b->since = b->rest_until = now_ms + b->rest_ms;
+    e->rests++;
+    return true;
+}
+
+bool safir_hook_engine_wake(SafirHookEngine *e, uint64_t now_ms) {
+    bool resting = false;
+    for (unsigned i = 0; i < e->n; ++i) {
+        SafirHookBp *bp = &e->bp[i];
+        if (!bp->rest_until) continue;
+        if (now_ms < bp->rest_until || bp->step_tid) { resting = true; continue; }
+        bp->rest_until = 0;
+        bp->rearm = 0;
+        if (bp->armed) continue;
+        if (write_u32(e, bp->addr, SAFIR_HOOK_BRK_A64) == 0) { bp->armed = 1; bp->since = now_ms; }
+        else e->lost++;
+    }
+    return resting;
 }
 
 unsigned safir_hook_engine_rearm(SafirHookEngine *e) {
     unsigned n = 0;
     for (unsigned i = 0; i < e->n; ++i) {
         SafirHookBp *bp = &e->bp[i];
-        if (!bp->rearm) continue;
+        if (!bp->rearm || bp->rest_until) continue;
         bp->rearm = 0;
         if (write_u32(e, bp->addr, SAFIR_HOOK_BRK_A64) == 0) { bp->armed = 1; n++; }
     }

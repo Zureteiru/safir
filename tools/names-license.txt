@@ -1,0 +1,18 @@
+Safir names data (names.bin)
+
+JMnedict, copyright Electronic Dictionary Research and Development Group, CC BY-SA 4.0
+https://www.edrdg.org/enamdict/enamdict_doc.html
+https://creativecommons.org/licenses/by-sa/4.0/
+From the Yomitan edition, https://github.com/yomidevs/jmdict-yomitan
+
+Character names from The Visual Novel Database, https://vndb.org
+Contains information from VNDB, which is made available here under the
+Open Database License (ODbL) 1.0. Individual contents: Database Contents License 1.0.
+https://opendatacommons.org/licenses/odbl/1-0/
+https://opendatacommons.org/licenses/dbcl/1-0/
+
+Switch title IDs of the games from titledb, https://github.com/blawar/titledb
+
+Safir keeps the names, readings and roles, matches the games to their Switch
+title IDs, and builds an offline index (tools/build_names.py). Names that VNDB
+marks as spoilers are left out.

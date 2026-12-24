@@ -1,11 +1,16 @@
 /*
  * include/safir_anki.h
  *
- * Anki mining through AnkiConnect (the Anki add-on that takes JSON over HTTP, port 8765), the
- * same cards and requests as vnreader's runtime/src/anki.cpp, on fixed buffers. One button adds
- * the word in the popup as a Basic note: Front = the word, Back = reading, numbered senses, the
- * line it came from with the word in bold, and the game. The deck is made if missing; a word
- * already in the deck is not added twice. Pure C: the socket side is switch/anki_net.c.
+ * Anki mining through AnkiConnect (the Anki add-on that takes JSON over HTTP, port 8765), on fixed
+ * buffers. One button adds the word in the popup to a deck, which is made if it is missing. A word
+ * that the deck has already is not added twice. Two kinds of card:
+ *
+ * - Basic: the first field is the word, the second has the reading, numbered senses, the line it
+ *   came from with the word in bold, and the game (the cards of vnreader's runtime/src/anki.cpp).
+ * - Lapis (github.com/donkuri/lapis) and note types with the same field names: every part has its
+ *   own field, and the game's picture goes in "Picture".
+ *
+ * Pure C: the socket side is switch/anki_net.c.
  */
 #ifndef SAFIR_ANKI_H
 #define SAFIR_ANKI_H
@@ -30,28 +35,49 @@ typedef struct {
 
 void safir_anki_settings_default(SafirAnkiSettings *s);
 
-/* The card's two fields (HTML). `line` is the whole recognized line, `start`/`matched` the
- * word's place in it. False when a field does not fit (it is then cut, still valid). */
-bool safir_anki_card(const char *headword, const char *reading, const char *gloss, const uint32_t *line,
-                     size_t line_len, size_t start, size_t matched, const char *source, char *front,
-                     size_t front_cap, char *back, size_t back_cap);
+/* The fields of a Lapis note type hold the parts of a card one by one. */
+#define SAFIR_LAPIS_WORD "Expression"
+#define SAFIR_LAPIS_ANSWER "MainDefinition"
+bool safir_anki_fields_are_lapis(const char (*fields)[64], int n);
+/* The settings name such a note type (front and back are the two fields above). */
+bool safir_anki_is_lapis(const SafirAnkiSettings *s);
 
-/* The request body: createDeck then addNote, in one "multi" call. 0 when it does not fit. */
-size_t safir_anki_add_note_request(const SafirAnkiSettings *s, const char *front, const char *back, char *out,
-                                   size_t cap);
+/* A card before it has a form. UTF-8; NULL or "" for what is missing. */
+typedef struct {
+    const char *word, *reading, *gloss;
+    const char *pitch;    /* downstep positions, "0,2" */
+    const char *sentence; /* the line, with the word's place in it in bytes */
+    uint32_t at, len;
+    const char *source;   /* the game */
+    const char *picture;  /* the file's name in Anki's media folder */
+} SafirAnkiNote;
+
+/* The request body: createDeck then addNote, in one "multi" call. 0 when it does not fit.
+ * *split is 0, or the place in the body where the picture's bytes go in, as base64. */
+size_t safir_anki_add_note_request(const SafirAnkiSettings *s, const SafirAnkiNote *note, char *out, size_t cap,
+                                   size_t *split);
+
+/* A note as a text file and back: the cards that wait for the PC. Read changes `text` and points
+ * into it; false when it is not such a file. Write returns 0 when it does not fit. */
+size_t safir_anki_note_write(const SafirAnkiNote *note, char *out, size_t cap);
+bool safir_anki_note_read(char *text, SafirAnkiNote *note);
+
+/* Base64 of n bytes, no line breaks: 4 characters for every 3 bytes begun. Returns their count. */
+size_t safir_base64(const uint8_t *in, size_t n, char *out);
 
 /* {"action":"version","version":6}: the probe for the PC finder. */
 const char *safir_anki_version_request(void);
 
-/* A full HTTP/1.1 POST of `body` to host:port. 0 when it does not fit. */
-size_t safir_anki_http_post(const char *host, uint16_t port, const char *body, char *out, size_t cap);
+/* The head of an HTTP/1.1 POST of `body_len` bytes to host:port. 0 when it does not fit. */
+size_t safir_anki_http_head(const char *host, uint16_t port, size_t body_len, char *out, size_t cap);
 
 /* Status code of an HTTP reply (0: not HTTP) and where its body starts. */
 int safir_anki_http_status(const char *resp, size_t len, const char **body, size_t *body_len);
 
-/* What to tell the reader about an addNote reply ("Added to Anki", "Already in Anki", ...).
+/* An addNote reply, and what to tell the reader about it ("Added to Anki", "Already in Anki", ...).
  * status 0 = no connection. */
-const char *safir_anki_reply_message(int status, const char *body, size_t len, char *msg, size_t cap);
+typedef enum { SAFIR_ANKI_NO_ANSWER, SAFIR_ANKI_REFUSED, SAFIR_ANKI_DUPLICATE, SAFIR_ANKI_ADDED } SafirAnkiReply;
+SafirAnkiReply safir_anki_reply(int status, const char *body, size_t len, char *msg, size_t cap);
 
 /* AnkiConnect's version from a version reply; -2 when it answered with an error (needs a key),
  * -1 when it is not AnkiConnect. */

@@ -11,6 +11,7 @@
 #ifndef SAFIR_TEXT_HOOK_H
 #define SAFIR_TEXT_HOOK_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -44,6 +45,9 @@ typedef struct TextHookMeta {
     uint32_t seq;
     uint32_t session_gen;
     uint8_t attached;
+    uint8_t maybe_old; /* a found hook that is true only until the game closes: a line that did not change may be
+                        * an old one */
+    uint8_t resting;   /* a hook that fires too often is off for a moment: the line may be old or cut */
 } TextHookMeta;
 
 size_t text_hook_snapshot_meta(uint32_t *cps, size_t cap, TextHookMeta *meta);
@@ -52,6 +56,29 @@ size_t text_hook_snapshot(uint32_t *cps, size_t cap, uint64_t *title, uint32_t *
 /* One line on what the hooks are doing ("hooked 3 of 3 (1.0.2)", "no script", ...).
  * *gen changes whenever the line changes. */
 void text_hook_status(char *buf, size_t cap, uint32_t *gen);
+
+/* Finds a hook for a game or a game version that no script fits (safir_hook_find.h): the thread
+ * searches the game's memory for the line OCR read and keeps the places that also show the next
+ * lines. They are saved in hooks/local/found.txt, used from then on, and read about 20 times a
+ * second: no break instruction. text_hook_status() tells the user what to do next. */
+void text_hook_find(bool on);
+/* The search is on and not finished. */
+bool text_hook_finding(void);
+/* The line on the screen now, after each scan while the search is on. */
+void text_hook_find_line(const uint32_t *cps, size_t n);
+/* The running game uses a found hook; forget removes it (the script is used again). */
+bool text_hook_is_found(void);
+void text_hook_forget(void);
+
+/* The last lines of the running game (safir_history.h), hooked or read from the screen; works with
+ * the hooks off too. seen: a line a scan read; ignored while the hooks give the text. history: the
+ * numbers of the lines kept, [*first, *end), false when there are none for this title. */
+void text_hook_history_seen(uint64_t title, const uint32_t *cps, size_t n);
+bool text_hook_history(uint64_t title, uint32_t *first, uint32_t *end);
+size_t text_hook_history_line(uint32_t id, uint32_t *cps, size_t cap);
+
+/* The game's own name (Japanese when it has one). False: not known (hooks off). */
+bool text_hook_game_name(uint64_t title, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

@@ -318,8 +318,8 @@ static int parse_op(vocr_model *m, unsigned i, const unsigned char *r, unsigned 
     }
     {
         /* split load: the head's arrays stay in the file (an int8 head with a bias only) */
-        const int ext = last && m->hole_len != 0;
-        if (ext && (op->flags & (F_INT8 | F_BIAS)) != (F_INT8 | F_BIAS)) return VOCR_E_FORMAT;
+        const int ext = i >= m->cut && m->hole_len != 0;
+        if (ext && last && (op->flags & (F_INT8 | F_BIAS)) != (F_INT8 | F_BIAS)) return VOCR_E_FORMAT;
         if (!in_blob(total, w_off, w_bytes) || !hole_ok(m, w_off, w_bytes, ext)) return VOCR_E_FORMAT;
         if (op->flags & F_INT8) {
             if (!in_blob(total, s_off, 4u * op->cout_pad) || !hole_ok(m, s_off, 4u * op->cout_pad, ext))
@@ -328,7 +328,7 @@ static int parse_op(vocr_model *m, unsigned i, const unsigned char *r, unsigned 
             op->scale = ext ? NULL : (const float *)(const void *)blob_at(m, s_off);
         } else {
             if (s_off) return VOCR_E_FORMAT;
-            op->w = (const float *)(const void *)blob_at(m, w_off);
+            op->w = ext ? NULL : (const float *)(const void *)blob_at(m, w_off);
         }
         if (op->flags & F_BIAS) {
             if (!in_blob(total, b_off, 4u * op->cout_pad) || !hole_ok(m, b_off, 4u * op->cout_pad, ext))
@@ -338,9 +338,9 @@ static int parse_op(vocr_model *m, unsigned i, const unsigned char *r, unsigned 
             return VOCR_E_FORMAT;
         }
         if (ext) {
-            m->head_w_off = w_off;
-            m->head_s_off = s_off;
-            m->head_b_off = b_off;
+            m->ext_w[i] = w_off;
+            m->ext_s[i] = s_off;
+            m->ext_b[i] = b_off;
         }
     }
     *rows = op->h_out;
@@ -397,7 +397,7 @@ static int parse_gate(vocr_model *m, const unsigned char *g, size_t avail)
     return VOCR_OK;
 }
 
-static int load_impl(vocr_model *m, const void *blob, size_t bytes, uint32_t hole_off, uint32_t hole_len)
+static int load_impl(vocr_model *m, const void *blob, size_t bytes, unsigned cut, uint32_t hole_off, uint32_t hole_len)
 {
     const unsigned char *b = (const unsigned char *)blob;
     const uint16_t one = 1;
@@ -438,6 +438,8 @@ static int load_impl(vocr_model *m, const void *blob, size_t bytes, uint32_t hol
         m->max_width < MIN_WIDTH || m->max_width > 8192 || m->max_width % m->stride ||
         !in_blob(total, ops_off, OP_BYTES * m->n_ops) || !hole_ok(m, ops_off, OP_BYTES * m->n_ops, 0))
         return VOCR_E_FORMAT;
+    m->cut = cut ? cut : m->n_ops - 1u;
+    if (m->cut >= m->n_ops) return VOCR_E_ARG;
     rows = m->height;
     for (i = 0; i < m->n_ops; i++) {
         rc = parse_op(m, i, blob_at(m, ops_off) + OP_BYTES * i, &rows, &chans, total);
@@ -480,13 +482,73 @@ static int load_impl(vocr_model *m, const void *blob, size_t bytes, uint32_t hol
 
 int vocr_load(vocr_model *m, const void *blob, size_t bytes)
 {
-    return load_impl(m, blob, bytes, 0, 0);
+    return load_impl(m, blob, bytes, 0, 0, 0);
 }
 
 int vocr_load_split(vocr_model *m, const void *blob, size_t bytes, uint32_t hole_off, uint32_t hole_len)
 {
     if (!hole_len) return VOCR_E_ARG;
-    return load_impl(m, blob, bytes, hole_off, hole_len);
+    return load_impl(m, blob, bytes, 0, hole_off, hole_len);
+}
+
+int vocr_load_cut(vocr_model *m, const void *blob, size_t bytes, unsigned cut, uint32_t hole_off, uint32_t hole_len)
+{
+    if (!hole_len || !cut) return VOCR_E_ARG;
+    return load_impl(m, blob, bytes, cut, hole_off, hole_len);
+}
+
+int vocr_cut_span(const void *hdr, size_t n, unsigned *cut, uint32_t *off, uint32_t *len, uint32_t *total)
+{
+    const unsigned char *b = (const unsigned char *)hdr, *r;
+    uint32_t lo, hi, e;
+    unsigned n_ops, i, c;
+    int rc;
+    if (!cut) return VOCR_E_ARG;
+    rc = vocr_head_span(hdr, n, off, len, total); /* checks the header and the head */
+    if (rc) return rc;
+    n_ops = rd16(b + 22);
+    r = b + rd32(b + 28);
+    for (c = 2; c + 1u < n_ops; c++)
+        if (r[OP_BYTES * c] == T_PW && (r[OP_BYTES * c + 1u] & F_COLLAPSE)) break;
+    if (c + 1u >= n_ops) return VOCR_E_MODE;
+    lo = *off;
+    hi = *off + *len;
+    for (i = c; i + 1u < n_ops; i++) {
+        const unsigned char *o = r + OP_BYTES * i;
+        const uint32_t w = rd32(o + 16), wb = rd32(o + 20), bo = rd32(o + 24), so = rd32(o + 28);
+        const unsigned N = rd16(o + 34);
+        /* one row and one column per frame from here on; matrices in int8 */
+        if (rd16(o + 14) != 1 || o[5] != 1 || (o[0] != T_PW && o[0] != T_DW) || (o[0] == T_PW && !(o[1] & F_INT8)) ||
+            (i > c && (rd16(o + 12) != 1 || (o[1] & F_COLLAPSE))) || (o[0] == T_DW && r[OP_BYTES * (i + 1u)] == T_DW))
+            return VOCR_E_MODE;
+        if (w < lo) lo = w;
+        if ((e = w + wb) > hi) hi = e;
+        if (bo && bo < lo) lo = bo;
+        if (bo && (e = bo + 4u * N) > hi) hi = e;
+        if (so && so < lo) lo = so;
+        if (so && (e = so + 4u * N) > hi) hi = e;
+    }
+    hi = (uint32_t)al16(hi);
+    if (lo < HEADER_BYTES || (lo & 15u) || hi <= lo || hi > *total) return VOCR_E_FORMAT;
+    *cut = c;
+    *off = lo;
+    *len = hi - lo;
+    return VOCR_OK;
+}
+
+int vocr_cut_body(const vocr_model *m, vocr_model *body)
+{
+    vocr_op *op;
+    if (!m || !body || !m->hole_len || m->cut < 2 || m->cut + 1u >= m->n_ops) return VOCR_E_ARG;
+    *body = *m;
+    body->n_ops = m->cut + 1u;
+    op = &body->op[m->cut]; /* its input is accumulated and quantised as a head's is; it never runs itself */
+    op->type = T_HEAD;
+    op->flags &= ~(unsigned)(F_RELU | F_RES | F_COLLAPSE);
+    memset(&body->gate, 0, sizeof body->gate);
+    memset(&body->two, 0, sizeof body->two);
+    memset(&body->attn, 0, sizeof body->attn);
+    return VOCR_OK;
 }
 
 int vocr_head_span(const void *hdr, size_t n, uint32_t *off, uint32_t *len, uint32_t *total)
@@ -2556,6 +2618,42 @@ static void head_batch(const vocr_ctx *c, unsigned nf, out_t *o, int two)
     }
     if (two) run_head2(c, nf, o);
     else run_head(c, nf, o);
+}
+
+void vocr_quant16(const float *x, unsigned K, unsigned P, int16_t *qx, float *sx) { quant16(x, K, K, P, qx, sx); }
+
+int vocr_pw_frames(const vocr_model *m, unsigned i, const int16_t *qx, const float *sx, unsigned nf, const int8_t *q,
+                   const float *scale, const float *bias, unsigned nb0, unsigned nblk, float *y)
+{
+    const vocr_op *op;
+    unsigned nb, f0;
+#ifdef VOCR_NEON
+    const unsigned step = VOCR_HEAD_CHUNK;
+#else
+    const unsigned step = 4;
+#endif
+    if (!m || i >= m->n_ops || !qx || !sx || !q || !scale || !y) return VOCR_E_ARG;
+    op = &m->op[i];
+    if (op->type != T_PW || !(op->flags & F_INT8) || nb0 + nblk > op->cout / 8u) return VOCR_E_ARG;
+    for (nb = 0; nb < nblk; nb++)
+        for (f0 = 0; f0 < nf; f0 += step) {
+            float *o = y + (size_t)f0 * op->cout + (size_t)(nb0 + nb) * 8u;
+            mm_i16(q + (size_t)nb * op->k * 8u, scale + nb * 8u, bias ? bias + nb * 8u : NULL, qx + (size_t)f0 * op->k,
+                   sx + f0, op->k, umin(step, nf - f0), o, op->cout, op->flags & F_RES ? o : NULL, op->cout,
+                   (op->flags & F_RELU) != 0);
+        }
+    return VOCR_OK;
+}
+
+int vocr_dw_frame(const vocr_model *m, unsigned i, const float *w, const float *bias, const float *win, float *out)
+{
+    vocr_op op;
+    if (!m || i >= m->n_ops || m->op[i].type != T_DW || !w || !win || !out) return VOCR_E_ARG;
+    op = m->op[i];
+    op.w = w;
+    op.bias = bias;
+    k_dw(&op, win, out, 0, 1);
+    return VOCR_OK;
 }
 
 int vocr_head_block(const vocr_model *m, const int16_t *qx, const float *sx, unsigned nf, const int8_t *q,

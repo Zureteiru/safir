@@ -59,10 +59,13 @@ RUN if [ ! -f /workspace/libs/libtesla/include/tesla.hpp ]; then \
 RUN python3 tools/check_memory_ledger.py
 
 # Configure and compile safir using Switch.cmake and Ninja
+# (--build-arg SAFIR_DEV=ON: the private test build with diagnostics, tools/build_dev.ps1)
+ARG SAFIR_DEV=OFF
 RUN cmake -B build_switch \
         -GNinja \
         -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake \
         -DSAFIR_TARGET=SWITCH \
+        -DSAFIR_DEV=${SAFIR_DEV} \
         -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build_switch --config Release \
     && echo "=== safir.elf binary section sizes ===" \

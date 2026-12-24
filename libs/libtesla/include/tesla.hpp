@@ -1103,6 +1103,12 @@ namespace tsl {
                 return Renderer::get().m_currentFramebuffer;
             }
 
+            /* Safir patch: a frame (startFrame .. endFrame) holds this. A background thread that lends
+             * the framebuffers while the overlay is hidden holds it as well, so a frame waits for it. */
+            static inline Mutex s_frameLock = 0;
+            static void lockFrames() { mutexLock(&s_frameLock); }
+            static void unlockFrames() { mutexUnlock(&s_frameLock); }
+
             static void returnFramebuffers() {
                 Renderer &r = Renderer::get();
                 if (!r.m_lent)
@@ -1280,6 +1286,7 @@ namespace tsl {
              * @warning Don't call this more than once before calling \ref endFrame
              */
             inline void startFrame() {
+                lockFrames();
                 this->m_currentFramebuffer = framebufferBegin(&this->m_framebuffer, nullptr);
             }
 
@@ -1292,6 +1299,7 @@ namespace tsl {
                 framebufferEnd(&this->m_framebuffer);
 
                 this->m_currentFramebuffer = nullptr;
+                unlockFrames();
             }
         };
 

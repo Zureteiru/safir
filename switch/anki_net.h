@@ -29,9 +29,13 @@ void safir_net_close(void);
 /* Makes a running scan or post give up soon (on exit). */
 void safir_net_cancel(void);
 
-/* Sends `req` to host:port and reads the reply into resp (NUL-terminated). Bytes read, or -1
+/* Gives the next bytes of a request: how many, with *p pointing at them until the next call; 0: that
+ * was all, negative: give up. */
+typedef long (*SafirNetSource)(void *user, const char **p);
+
+/* Sends a request to host:port and reads the reply into resp (NUL-terminated). Bytes read, or -1
  * when there was no connection. */
-int safir_net_post(const char *host, uint16_t port, const char *req, size_t req_len, char *resp, size_t cap,
+int safir_net_send(const char *host, uint16_t port, SafirNetSource next, void *user, char *resp, size_t cap,
                    int timeout_ms);
 
 /* Hosts on this device's /24 network with `port` open, as "a.b.c.d" into found[]. Returns how

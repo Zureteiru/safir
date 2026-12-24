@@ -9,6 +9,8 @@
  */
 #include "safir_hook_layout.h"
 
+#include "safir_fit.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -267,8 +269,10 @@ int safir_hook_geo_fit(const SafirOcrResult *ocr, const uint32_t *cps, size_t n,
         pitch16_p = median(tmp, nt_p);
         if (pitch16_p >= 8 * 16 && pitch16_p <= 120 * 16) {
             int nn = 0;
+            /* The rows' first characters: the advances are averages, so along a row their errors
+             * add up, and a long row would move the start of the short ones. */
             for (int i = 0; i < ns; ++i)
-                if (ink_class(scp[i]) >= 2) tmp[nn++] = sx16[i] - (sw32[i] * pitch16_p + 16) / 32;
+                if (ink_class(scp[i]) >= 2 && sk[i] < 8) tmp[nn++] = sx16[i] - (sw32[i] * pitch16_p + 16) / 32;
             if (nn < 3) {
                 nn = 0;
                 for (int i = 0; i < ns; ++i) tmp[nn++] = sx16[i] - (sw32[i] * pitch16_p + 16) / 32;
@@ -375,7 +379,40 @@ int safir_hook_geo_fit(const SafirOcrResult *ocr, const uint32_t *cps, size_t n,
     return 1;
 }
 
-unsigned safir_hook_geo_layout(const SafirHookGeo *geo, const uint32_t *cps, size_t n, SafirOcrResult *res) {
+/* Row lengths that the picture showed: len[r] characters in row r (0 = as the grid says). */
+typedef struct {
+    int16_t len[MAX_ROWS];
+} RowPlan;
+
+/* How many of the `left` characters at c the grid puts into one row. *hung: the last one is
+ * punctuation beyond the row's width. */
+static int row_take(const SafirHookGeo *geo, const uint32_t *c, int left, int *hung) {
+    *hung = 0;
+    if (geo->wrap_w <= 0) {
+        int take = left < geo->cols ? left : geo->cols;
+        if (take < left && hangs(c[take])) take++;
+        return take;
+    }
+    const int32_t limit16 = (int32_t)geo->wrap_w * 16;
+    int32_t acc16 = 0;
+    int take = 0;
+    while (take < left && take < SAFIR_MAX_CHARS_PER_LINE) {
+        const int32_t adv = prop_adv16(geo->pitch16, c[take], 0);
+        if (take > 0 && acc16 + adv > limit16) break;
+        acc16 += adv;
+        take++;
+    }
+    if (take < left && take < SAFIR_MAX_CHARS_PER_LINE && hangs(c[take])) {
+        const int32_t hadv = prop_adv16(geo->pitch16, c[take], 0);
+        if (geo->x0 + (acc16 + hadv) / 16 <= SAFIR_SCREEN_WIDTH && acc16 + hadv <= limit16 + geo->pitch16) {
+            take++;
+            *hung = 1;
+        }
+    }
+    return take;
+}
+
+static unsigned layout_rows(const SafirHookGeo *geo, const uint32_t *cps, size_t n, SafirOcrResult *res, const RowPlan *plan) {
     static Row rows[MAX_ROWS];
     static Row out[MAX_ROWS];
     static uint8_t wrapped_here[MAX_ROWS];
@@ -384,51 +421,21 @@ unsigned safir_hook_geo_layout(const SafirHookGeo *geo, const uint32_t *cps, siz
     memset(res, 0, sizeof(*res));
     const int nr = split_rows(cps, n, rows, MAX_ROWS);
     int no = 0;
-    if (geo->wrap_w > 0) {
-        const int32_t limit16 = (int32_t)geo->wrap_w * 16;
-        for (int r = 0; r < nr; ++r) {
-            int s = rows[r].start, left = rows[r].len;
-            while (left > 0 && no < MAX_ROWS) {
-                int32_t acc16 = 0;
-                int take = 0;
-                uint8_t hung = 0;
-                while (take < left && take < SAFIR_MAX_CHARS_PER_LINE) {
-                    const int32_t adv = prop_adv16(geo->pitch16, cps[s + take], 0);
-                    if (take > 0 && acc16 + adv > limit16) break;
-                    acc16 += adv;
-                    take++;
-                }
-                if (take < left && take < SAFIR_MAX_CHARS_PER_LINE && hangs(cps[s + take])) {
-                    const int32_t hadv = prop_adv16(geo->pitch16, cps[s + take], 0);
-                    if (geo->x0 + (acc16 + hadv) / 16 <= SAFIR_SCREEN_WIDTH && acc16 + hadv <= limit16 + geo->pitch16) {
-                        acc16 += hadv;
-                        take++;
-                        hung = 1;
-                    }
-                }
-                out[no].start = (int16_t)s;
-                out[no].len = (int16_t)take;
-                wrapped_here[no] = (take < left) ? 1 : 0;
-                row_hung[no] = hung;
-                no++;
-                s += take;
-                left -= take;
+    for (int r = 0; r < nr; ++r) { /* wrap rows longer than the textbox; punctuation hangs */
+        int s = rows[r].start, left = rows[r].len;
+        while (left > 0 && no < MAX_ROWS) {
+            int hung = 0, take = row_take(geo, cps + s, left, &hung);
+            if (plan && plan->len[no] > 0 && plan->len[no] <= left && plan->len[no] != take) {
+                take = plan->len[no];
+                hung = 0;
             }
-        }
-    } else {
-        for (int r = 0; r < nr; ++r) { /* wrap rows longer than the textbox; punctuation hangs */
-            int s = rows[r].start, left = rows[r].len;
-            while (left > 0 && no < MAX_ROWS) {
-                int take = left < geo->cols ? left : geo->cols;
-                if (take < left && hangs(cps[s + take])) take++;
-                out[no].start = (int16_t)s;
-                out[no].len = (int16_t)take;
-                wrapped_here[no] = 0;
-                row_hung[no] = 0;
-                no++;
-                s += take;
-                left -= take;
-            }
+            out[no].start = (int16_t)s;
+            out[no].len = (int16_t)take;
+            wrapped_here[no] = geo->wrap_w > 0 && take < left;
+            row_hung[no] = (uint8_t)hung;
+            no++;
+            s += take;
+            left -= take;
         }
     }
     const int first = no > SAFIR_MAX_LINES_PER_BOX ? no - SAFIR_MAX_LINES_PER_BOX : 0;
@@ -539,6 +546,10 @@ unsigned safir_hook_geo_layout(const SafirHookGeo *geo, const uint32_t *cps, siz
     return lines;
 }
 
+unsigned safir_hook_geo_layout(const SafirHookGeo *geo, const uint32_t *cps, size_t n, SafirOcrResult *res) {
+    return layout_rows(geo, cps, n, res, NULL);
+}
+
 int safir_hook_geo_same(const SafirHookGeo *a, const SafirHookGeo *b) {
     if (!a || !b) return 0;
     const int dx = a->x0 - b->x0, dy = a->y0 - b->y0, dp = a->pitch16 - b->pitch16;
@@ -605,7 +616,15 @@ SafirRect safir_hook_geo_band(const SafirHookGeo *geo, const uint32_t *cps, size
         if (b.x + b.w > x1) x1 = b.x + b.w;
         if (b.y + b.h > y1) y1 = b.y + b.h;
     }
-    if (geo->wrap_w > 0 && x1 > x0) {
+    if (x1 > x0) { /* the game may break a nearly full last row, so the row after it is read too */
+        const int row_w = geo->wrap_w > 0 ? geo->wrap_w : geo->cols * geo->pitch16 / 16;
+        const SafirTextLine *tl = work->line_count ? &work->lines[work->line_count - 1] : NULL;
+        if (tl && tl->char_count) {
+            const SafirRect e = tl->chars[tl->char_count - 1].screen_box;
+            if (e.x + e.w + geo->pitch16 / 16 * 3 > geo->x0 + row_w) y1 += geo->line_h;
+        }
+    }
+    if (x1 > x0) { /* room for the fit to find a row that starts a little beside the grid */
         int32_t pad_x = geo->pitch16 / 16;
         if (pad_x > 32) pad_x = 32;
         if (pad_x < 8) pad_x = 8;
@@ -762,182 +781,184 @@ int safir_hook_geo_score(const SafirHookGeo *geo, const uint32_t *cps, size_t n,
     return score_at_pitch(geo, cps, n, gray, band, sc, work, cells_used);
 }
 
-static int refine_tail_pad(uint32_t c) {
-    static const uint32_t cl[] = { 0x300D, 0x300F, 0xFF09, 0x3011, 0x3009, 0x300B, 0xFF3D, 0xFF5D, 0x0029, 0x005D };
-    static const uint32_t cp[] = { 0x3001, 0x3002, 0xFF0C, 0xFF0E, 0x002E, 0x002C };
-    if (in_set(c, cl, sizeof(cl) / sizeof(cl[0]))) return 10;
-    if (in_set(c, cp, sizeof(cp) / sizeof(cp[0]))) return 12;
-    return 4;
+/* A laid-out row in the band: its rectangle (band pixels at scale sc) and its characters. */
+typedef struct {
+    int x0, y0, x1, y1;
+    uint32_t cps[SAFIR_MAX_CHARS_PER_LINE];
+    int32_t centre[SAFIR_MAX_CHARS_PER_LINE];
+} RowView;
+
+/* right: where the rectangle ends (screen pixels), 0 = a little after the last character. */
+static bool row_view(const SafirHookGeo *geo, SafirRect band, int sc, const SafirTextLine *tl, int right, RowView *v) {
+    const int gw = ((int)band.w + sc - 1) / sc, gh = ((int)band.h + sc - 1) / sc;
+    const unsigned nc = tl->char_count;
+    if (nc == 0 || nc > SAFIR_MAX_CHARS_PER_LINE) return false;
+    const SafirRect first = tl->chars[0].screen_box, last = tl->chars[nc - 1].screen_box;
+    const int pad = geo->pitch16 / 16 * 3 / 8;
+    if (!right) right = (int)last.x + (int)last.w + pad;
+    v->x0 = ((int)first.x - pad - (int)band.x) / sc;
+    v->x1 = (right - (int)band.x) / sc;
+    v->y0 = ((int)first.y - (int)band.y) / sc;
+    v->y1 = ((int)first.y + (int)first.h - (int)band.y) / sc;
+    if (v->x0 < 0) v->x0 = 0;
+    if (v->x1 > gw) v->x1 = gw;
+    if (v->y0 < 0) v->y0 = 0;
+    if (v->y1 > gh) v->y1 = gh;
+    if (v->x1 - v->x0 < 8 || v->y1 - v->y0 < 6) return false;
+    for (unsigned k = 0; k < nc; ++k) {
+        const SafirRect b = tl->chars[k].screen_box;
+        v->cps[k] = tl->chars[k].codepoint;
+        v->centre[k] = (((int32_t)b.x - (int32_t)band.x) * 2 + (int32_t)b.w) * 8 / sc - v->x0 * 16;
+    }
+    return true;
 }
 
-int safir_hook_geo_refine_ex(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res,
-                             int *max_dx_out) {
-    static uint16_t ce[SAFIR_SCREEN_WIDTH];
-    enum { kRefEdge = 48 };
-    if (max_dx_out) *max_dx_out = 0;
-    if (!geo || geo->wrap_w <= 0 || !gray || !res || band.w == 0 || band.h == 0 || sc <= 0) return 0;
-    const int gw = ((int)band.w + sc - 1) / sc, gh = ((int)band.h + sc - 1) / sc;
+/* Where the textbox's rows end at the latest (screen pixels); beyond it is scenery. */
+static int box_end(const SafirHookGeo *geo) {
     const int pitch = geo->pitch16 / 16;
-    if (gw <= 4 || gh < 3 || gw > SAFIR_SCREEN_WIDTH || pitch < 8) return 0;
+    return geo->x0 + (geo->wrap_w > 0 ? geo->wrap_w : geo->cols * pitch) + pitch * 4 / 3;
+}
 
+static int refine_rows(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res,
+                       const SafirFitFont *font, int *max_dx_out) {
+    if (max_dx_out) *max_dx_out = 0;
+    if (!geo || geo->pitch16 < 8 * 16 || !gray || !res || band.w == 0 || band.h == 0 || sc <= 0) return 0;
+    const int gw = ((int)band.w + sc - 1) / sc;
     int refined = 0, max_dx = 0;
     for (unsigned r = 0; r < res->line_count && r < SAFIR_MAX_LINES_PER_BOX; ++r) {
         SafirTextLine *tl = &res->lines[r];
         const unsigned nc = tl->char_count;
-        if (nc < 2 || nc > SAFIR_MAX_CHARS_PER_LINE) continue;
-
-        const int32_t pred_x0 = (int32_t)tl->chars[0].screen_box.x;
-        const int32_t pred_x1 = (int32_t)tl->chars[nc - 1].screen_box.x + (int32_t)tl->chars[nc - 1].screen_box.w;
-        const int32_t pred_w = pred_x1 - pred_x0;
-        if (pred_w <= 4) continue;
-
-        const int pad = pitch / 2 + 2;
-        int32_t sx0 = (pred_x0 - pad) & ~1;
-        int32_t sx1 = (pred_x1 + pad + 1) & ~1;
-        if (sx0 < (int32_t)band.x) sx0 = (int32_t)band.x;
-        if (sx1 > (int32_t)band.x + (int32_t)band.w) sx1 = (int32_t)band.x + (int32_t)band.w;
-
-        const int cx0 = (int)((sx0 - (int32_t)band.x) / sc);
-        const int cx1 = (int)((sx1 - (int32_t)band.x + sc - 1) / sc);
-        const int sw = (cx1 <= gw ? cx1 : gw) - (cx0 >= 0 ? cx0 : 0);
-        const int sx0_c = cx0 >= 0 ? cx0 : 0;
-
-        const int32_t by = (int32_t)tl->chars[0].screen_box.y;
-        const int32_t bh = (int32_t)tl->chars[0].screen_box.h;
-        int cy0 = (int)((by + bh / 8 - (int32_t)band.y) / sc);
-        int cy1 = (int)((by + bh - bh / 8 - (int32_t)band.y) / sc);
-        if (cy0 < 0) cy0 = 0;
-        if (cy1 > gh) cy1 = gh;
-        if (sw < 4 || cy1 - cy0 < 3) continue;
-
-        uint16_t max_e = 0;
-        for (int x = 0; x < sw; ++x) ce[x] = 0;
-        for (int y = cy0; y < cy1; ++y) {
-            const uint8_t *row = gray + (size_t)y * gw + sx0_c;
-            for (int x = 0; x < sw; ++x) {
-                if (x + 1 < sw && abs((int)row[x + 1] - (int)row[x]) > kRefEdge) ce[x]++;
-                if (y + 1 < cy1 && abs((int)row[x + gw] - (int)row[x]) > kRefEdge) ce[x]++;
-            }
-        }
-        for (int x = 0; x < sw; ++x)
-            if (ce[x] > max_e) max_e = ce[x];
-        if (max_e < 4) continue;
-
-        const uint16_t thresh = (uint16_t)(max_e / 8 > 2 ? max_e / 8 : 2);
-        const uint16_t min_pk = (uint16_t)(thresh + 1 > 4 ? thresh + 1 : 4);
-        int px0_c = (int)((pred_x0 - (int32_t)band.x) / sc) - sx0_c;
-        int px1_c = (int)((pred_x1 - (int32_t)band.x) / sc) - sx0_c;
-        if (px0_c < 0) px0_c = 0;
-        if (px1_c > sw) px1_c = sw;
-        int32_t active_px = 0;
-        for (int x = px0_c; x < px1_c; ++x)
-            if (ce[x] >= thresh) active_px++;
-        if (active_px * sc * 6 < pred_w) continue;
-
-        /* Find leftmost and rightmost glyph ink runs, ignoring 1-col border spikes and trailing next icons. */
-        int32_t ink_x0 = -1, ink_x1 = -1, prev_b = -1;
-        const int32_t gap_break = pitch * 2 / 3 > 18 ? pitch * 2 / 3 : 18;
-        int i = 0;
-        while (i < sw) {
-            while (i < sw && ce[i] < thresh) i++;
-            if (i >= sw) break;
-            int j = i;
-            uint16_t pk = 0;
-            while (j < sw) {
-                if (ce[j] >= thresh) {
-                    if (ce[j] > pk) pk = ce[j];
-                    j++;
-                } else if (j + 1 < sw && ce[j + 1] >= thresh) {
-                    j++;
-                } else {
-                    break;
-                }
-            }
-            const int32_t ra = (int32_t)band.x + (sx0_c + i) * sc;
-            const int32_t rb = (int32_t)band.x + (sx0_c + j) * sc;
-            if (ink_x0 < 0) {
-                if (rb >= pred_x0 - pad && ra <= pred_x0 + pad && (pk >= min_pk || rb - ra >= 4)) {
-                    ink_x0 = ra;
-                    ink_x1 = rb;
-                    prev_b = rb;
-                }
-            } else {
-                if (rb - ra <= sc && pk < min_pk) {
-                    i = j + 1;
-                    continue;
-                }
-                if (ink_x1 - ink_x0 <= sc * 2 && ra - prev_b >= gap_break && ra <= pred_x0 + pad &&
-                    (pk >= min_pk || rb - ra >= 4)) {
-                    ink_x0 = ra;
-                    ink_x1 = rb;
-                    prev_b = rb;
-                    i = j + 1;
-                    continue;
-                }
-                if (prev_b >= pred_x1 - pitch && ra - prev_b >= gap_break) break;
-                if (rb <= pred_x1 + pad) {
-                    ink_x1 = rb;
-                    prev_b = rb;
-                }
-            }
-            i = j + 1;
-        }
-        if (ink_x0 < 0 || ink_x1 <= ink_x0) continue;
-
-        int32_t eff_x1 = ink_x1 + refine_tail_pad(tl->chars[nc - 1].codepoint);
-        if (eff_x1 > SAFIR_SCREEN_WIDTH) eff_x1 = SAFIR_SCREEN_WIDTH;
-        const int32_t ink_w = eff_x1 - ink_x0;
-        if (ink_w * 100 < pred_w * 85 || ink_w * 100 > pred_w * 115) continue;
-
-        int32_t edges[SAFIR_MAX_CHARS_PER_LINE + 1];
-        edges[0] = ink_x0;
+        RowView v;
+        SafirFitSpan f[SAFIR_MAX_CHARS_PER_LINE];
+        if (!row_view(geo, band, sc, tl, font ? box_end(geo) : 0, &v)) continue;
+        const int x0 = v.x0;
+        if (!safir_fit_line(gray + (size_t)v.y0 * (size_t)gw + x0, (size_t)gw, (unsigned)(v.x1 - x0), (unsigned)(v.y1 - v.y0),
+                            -1, v.cps, v.centre, nc, geo->pitch16 / sc, font, f))
+            continue;
         for (unsigned k = 0; k < nc; ++k) {
-            const int32_t ox1 = (int32_t)tl->chars[k].screen_box.x + (int32_t)tl->chars[k].screen_box.w;
-            edges[k + 1] = ink_x0 + (int32_t)((int64_t)(ox1 - pred_x0) * ink_w / pred_w);
-        }
-        const int reach = (pitch / 3) / sc > 2 ? (pitch / 3) / sc : 2;
-        for (unsigned k = 1; k < nc; ++k) {
-            const int c_approx = (int)((edges[k] - (int32_t)band.x) / sc) - sx0_c;
-            int lo = (int)((edges[k - 1] - (int32_t)band.x) / sc) - sx0_c + 1;
-            int hi = (int)((edges[k + 1] - (int32_t)band.x) / sc) - sx0_c - 1;
-            if (lo < c_approx - reach) lo = c_approx - reach;
-            if (hi > c_approx + reach) hi = c_approx + reach;
-            if (lo < 0) lo = 0;
-            if (hi >= sw) hi = sw - 1;
-            int best_c = c_approx;
-            int32_t best_v = 0x7FFFFFFF;
-            for (int cc = lo; cc <= hi; ++cc) {
-                const int32_t d = abs(cc - c_approx);
-                const int32_t v = (int32_t)ce[cc] * 16 + d;
-                if (v < best_v) {
-                    best_v = v;
-                    best_c = cc;
-                }
-            }
-            if (lo <= hi) edges[k] = (int32_t)band.x + (sx0_c + best_c) * sc;
-        }
-        edges[nc] = ink_x1 + 2;
-        if (edges[nc] <= edges[nc - 1] + 2) edges[nc] = edges[nc - 1] + 2;
-        if (edges[nc] > SAFIR_SCREEN_WIDTH) edges[nc] = SAFIR_SCREEN_WIDTH;
-
-        for (unsigned k = 0; k < nc; ++k) {
-            int32_t x = edges[k] < 0 ? 0 : edges[k];
-            int32_t w = edges[k + 1] - x;
-            if (w < 2) w = 2;
-            if (x + w > SAFIR_SCREEN_WIDTH) w = SAFIR_SCREEN_WIDTH - x;
+            SafirRect *b = &tl->chars[k].screen_box;
+            const int32_t x = (int32_t)band.x + (x0 + f[k].x0) * sc, w = (f[k].x1 - f[k].x0) * sc;
             if (ink_class(tl->chars[k].codepoint) >= 2) {
-                const int32_t old_c2 = (int32_t)tl->chars[k].screen_box.x * 2 + (int32_t)tl->chars[k].screen_box.w;
-                const int32_t new_c2 = x * 2 + w;
-                const int dc = abs((int)(new_c2 - old_c2)) / 2;
+                const int dc = abs((int)(x * 2 + w - ((int32_t)b->x * 2 + (int32_t)b->w))) / 2;
                 if (dc > max_dx) max_dx = dc;
             }
-            tl->chars[k].screen_box.x = (uint16_t)x;
-            tl->chars[k].screen_box.w = (uint16_t)(w > 0 ? w : 1);
+            b->x = (uint16_t)x;
+            b->w = (uint16_t)(x + w > SAFIR_SCREEN_WIDTH ? SAFIR_SCREEN_WIDTH - x : w);
+            tl->glyph[k][0] = (int8_t)((f[k].g0 - f[k].x0) * sc);
+            tl->glyph[k][1] = (int8_t)((f[k].g1 - f[k].x1) * sc);
         }
         refined++;
     }
     if (max_dx_out) *max_dx_out = max_dx;
     return refined;
+}
+
+/* The grid says how many characters a row holds, but the game's own rules (its glyph widths, which
+ * character may not start a row) can say a few more or less, and then every later border is
+ * beside its glyph. The picture decides. A row that starts at a certain character has a cost
+ * for every place where it could end (safir_fit_ends); the cheapest way through the whole
+ * text is the reading. Only the few best starts of each row are followed. */
+enum { kStarts = 5, kMoreMax = 4 };
+typedef struct {
+    int32_t cost;
+    int16_t row, at; /* the next character: the game's row, and the place in it */
+    int16_t len[SAFIR_MAX_LINES_PER_BOX];
+} Reading;
+
+static bool read_rows(const SafirHookGeo *geo, const uint32_t *cps, size_t n, const uint8_t *gray, SafirRect band, int sc,
+                      RowPlan *plan, SafirFitFont *font) {
+    static Row rows[MAX_ROWS];
+    static Reading cur[kStarts], next[kStarts], done; /* the engine lock is held, like for every scan */
+    const int nr = split_rows(cps, n, rows, MAX_ROWS);
+    const int gw = ((int)band.w + sc - 1) / sc, gh = ((int)band.h + sc - 1) / sc, pitch = geo->pitch16 / 16;
+    const int pad = pitch * 3 / 8, box_w = geo->wrap_w > 0 ? geo->wrap_w : geo->cols * pitch;
+    int x0 = (geo->x0 - pad - (int)band.x) / sc, x1 = (box_end(geo) - (int)band.x) / sc;
+    if (x0 < 0) x0 = 0;
+    if (x1 > gw) x1 = gw;
+    if (nr == 0 || x1 - x0 < 8) return false;
+    const int32_t centre0 = ((geo->x0 - (int)band.x) * 16 + geo->pitch16 / 2) / sc - x0 * 16;
+    int have = 1;
+    memset(&cur[0], 0, sizeof(cur[0]));
+    done.cost = -1;
+    for (int r = 0; r < SAFIR_MAX_LINES_PER_BOX && have > 0; ++r) {
+        int kept = 0;
+        const int cy = geo->y0 + r * geo->line_h - (int)band.y;
+        int y0 = (cy - geo->char_h / 2) / sc, y1 = (cy - geo->char_h / 2 + geo->char_h) / sc;
+        if (y0 < 0) y0 = 0;
+        if (y1 > gh) y1 = gh;
+        for (int h = 0; h < have; ++h) {
+            const Row line = rows[cur[h].row];
+            const uint32_t *c = cps + line.start + cur[h].at;
+            const int left = line.len - cur[h].at;
+            int hung, take = row_take(geo, c, left, &hung), lo = take, hi = take;
+            /* A row far shorter than the box ends where the game ended it. */
+            if (take < left || take + 3 >= box_w / pitch) {
+                lo = take - kMoreMax < 1 ? 1 : take - kMoreMax;
+                hi = take + kMoreMax > left ? left : take + kMoreMax;
+            }
+            if (hi > SAFIR_MAX_CHARS_PER_LINE) hi = SAFIR_MAX_CHARS_PER_LINE;
+            if (lo > hi) lo = hi;
+            int32_t cost[2 * kMoreMax + 1];
+            const bool ink = y1 - y0 >= 6 && safir_fit_ends(gray + (size_t)y0 * (size_t)gw + x0, (size_t)gw, (unsigned)(x1 - x0),
+                                                            (unsigned)(y1 - y0), font, c, centre0, (unsigned)lo, (unsigned)hi,
+                                                            geo->pitch16 / sc, cost);
+            for (int len = lo; len <= hi; ++len) {
+                Reading t = cur[h];
+                const int off = len > take ? len - take : take - len;
+                if (ink && cost[len - lo] < 0) continue;
+                t.cost += ink ? cost[len - lo] : 300 + 40 * len;
+                t.cost += off * 10; /* the grid's word counts a little too */
+                if (len < left && hangs(c[len])) t.cost += 90; /* few games start a row with it */
+                t.len[r] = (int16_t)len;
+                t.at = (int16_t)(t.at + len);
+                if (len == left) {
+                    t.at = 0;
+                    t.row++;
+                }
+                if (t.row == nr) {
+                    if (done.cost < 0 || t.cost < done.cost) done = t;
+                    continue;
+                }
+                int at = -1; /* two ways to the same start: the cheaper one */
+                for (int q = 0; q < kept && at < 0; ++q)
+                    if (next[q].row == t.row && next[q].at == t.at) at = q;
+                if (at >= 0) {
+                    if (next[at].cost <= t.cost) continue;
+                } else if (kept < kStarts) {
+                    at = kept++;
+                } else {
+                    at = kStarts - 1;
+                    if (next[at].cost <= t.cost) continue;
+                }
+                for (; at > 0 && next[at - 1].cost > t.cost; --at) next[at] = next[at - 1];
+                next[at] = t;
+            }
+        }
+        have = 0;
+        for (int q = 0; q < kept; ++q)
+            if (done.cost < 0 || next[q].cost < done.cost) cur[have++] = next[q];
+    }
+    if (done.cost < 0) return false;
+    memset(plan, 0, sizeof(*plan));
+    for (int r = 0; r < SAFIR_MAX_LINES_PER_BOX; ++r) plan->len[r] = done.len[r];
+    return true;
+}
+
+unsigned safir_hook_geo_place(const SafirHookGeo *geo, const uint32_t *cps, size_t n, const uint8_t *gray, SafirRect band,
+                              int sc, SafirOcrResult *res, int *max_dx_out) {
+    static RowPlan plan;
+    SafirFitFont font = { 0, 0, 0, 0 };
+    if (max_dx_out) *max_dx_out = 0;
+    const bool pic = gray && band.w != 0 && band.h != 0 && sc > 0 && geo && geo->pitch16 >= 8 * 16;
+    const bool read = pic && read_rows(geo, cps, n, gray, band, sc, &plan, &font);
+    const unsigned lines = layout_rows(geo, cps, n, res, read ? &plan : NULL);
+    if (pic && lines) (void)refine_rows(geo, gray, band, sc, res, read ? &font : NULL, max_dx_out);
+    return lines;
+}
+
+int safir_hook_geo_refine_ex(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res,
+                             int *max_dx_out) {
+    return refine_rows(geo, gray, band, sc, res, NULL, max_dx_out);
 }
 
 int safir_hook_geo_refine(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res) {

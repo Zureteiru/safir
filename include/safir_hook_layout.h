@@ -66,12 +66,18 @@ SafirRect safir_hook_geo_band(const SafirHookGeo *geo, const uint32_t *cps, size
 int safir_hook_geo_score(const SafirHookGeo *geo, const uint32_t *cps, size_t n, const uint8_t *gray, SafirRect band,
                          SafirOcrResult *work, int *cells);
 
-/* Refines a proportional laid-out result (res from safir_hook_geo_layout) against the decoded
- * grayscale band (at scale sc) using vertical stroke-edge density and boundary gap snapping.
- * No-op (returns 0) when geo->wrap_w <= 0. Returns the number of refined rows. */
+/* Moves the laid-out characters (res from safir_hook_geo_layout) onto their glyphs in the
+ * decoded grayscale band (at scale sc), row by row (include/safir_fit.h). Returns the number of
+ * rows found; the others keep the grid. *max_dx_out: how far a letter moved at most, pixels. */
 int safir_hook_geo_refine_ex(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res,
                              int *max_dx_out);
 int safir_hook_geo_refine(const SafirHookGeo *geo, const uint8_t *gray, SafirRect band, int sc, SafirOcrResult *res);
+
+/* The layout and the refinement in one, and between them the picture corrects how many characters a
+ * wrapped row holds. gray: the band from safir_hook_geo_band() at scale sc, or NULL (grid only).
+ * Returns the rows in res. */
+unsigned safir_hook_geo_place(const SafirHookGeo *geo, const uint32_t *cps, size_t n, const uint8_t *gray, SafirRect band,
+                              int sc, SafirOcrResult *res, int *max_dx_out);
 
 /* games file line: "<16 hex title id> x0 y0 pitch16 line_h char_h cols wrap_w". */
 int safir_hook_geo_format(uint64_t title, const SafirHookGeo *geo, char *out, size_t cap);

@@ -1,6 +1,7 @@
 #ifndef SAFIR_OCR_H
 #define SAFIR_OCR_H
 
+#include "safir_crop.h"
 #include "safir_types.h"
 #include "safir_ledger.h"
 #include <stdint.h>
@@ -152,6 +153,9 @@ bool safir_ocr_vocr_restore_weights(SafirOcrBackend *backend);
 void safir_ocr_vocr_set_stream_head(bool on);
 /** POOL_OCR_WEIGHTS bytes the model file needs after the backend, as it would load now; 0 if unreadable. */
 size_t safir_ocr_vocr_weights_bytes(const char *path);
+/* The same with only the front of the network in memory and its last layers streamed too (0: not possible for
+ * this model). safir_ocr_vocr_load_file does so by itself when the memory it has is less than weights_bytes. */
+size_t safir_ocr_vocr_cut_bytes(const char *path);
 /**
  * Memory (16-byte aligned) for the next safir_ocr_vocr_load_file's model instead of POOL_OCR_WEIGHTS
  * (NULL: the pool). The backend itself stays in the pool. lend_weights then lends all of it.
@@ -200,6 +204,13 @@ int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, 
 int safir_scan_prepare_full(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
                             uint8_t *full, size_t full_cap, SafirScanPlan *plan);
 
+/* The same plan from a frame that is not a JPEG (the console reads the display's buffer): `crop`
+ * has the contract of safir_jpeg_crop_multi(). half_ready: buf already holds the region at half
+ * resolution. */
+typedef int (*SafirCropFn)(void *user, const SafirJpegTarget *targets, size_t count);
+int safir_scan_prepare_frame(SafirCropFn crop, void *user, SafirRect region, uint8_t *buf, size_t buf_cap,
+                             bool half_ready, SafirScanPlan *plan);
+
 /* Host diagnostics: print pass-1 lines to stderr. */
 void safir_scan_set_debug(bool on);
 
@@ -209,6 +220,30 @@ void safir_scan_set_debug(bool on);
  */
 bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf, const SafirScanPlan *plan,
                                    SafirOcrResult *out);
+
+/**
+ * Runs the network over a batch of lines on several CPU cores. `run` calls item(user, worker,
+ * index) once for every index in [0, count), with worker in [0, workers); calls with the same
+ * worker number must not overlap. Items come longest first. The result does not depend on the
+ * order or on the number of workers. NULL or workers < 2: one after the other (default).
+ * Each worker after the first takes one more VOCR arena from POOL_OCR_SCRATCH; without room for
+ * it, fewer workers run.
+ */
+#define SAFIR_OCR_MAX_WORKERS 4
+typedef void (*SafirOcrItem)(void *user, int worker, int index);
+typedef void (*SafirOcrRunner)(SafirOcrItem item, void *user, int count, int workers);
+void safir_ocr_vocr_set_runner(SafirOcrRunner run, int workers);
+
+/** Where the last scan spent its time (microseconds of `clock`). */
+typedef struct SafirOcrTimes {
+    uint32_t prep_find_us, prep_decode_us; /* safir_scan_prepare: line finder, JPEG passes */
+    /* safir_ocr_vocr_recognize_plan: line finder, network bodies, streamed head */
+    uint32_t find_us, body_us, head_us;
+    unsigned lines, frames, batches, workers;
+    unsigned unfitted; /* lines whose glyphs were not found in the picture (older, coarser boxes) */
+} SafirOcrTimes;
+void safir_ocr_vocr_set_clock(uint64_t (*clock_us)(void)); /* NULL (default): no times */
+const SafirOcrTimes *safir_ocr_vocr_times(void);
 
 /**
  * Initializes a deterministic synthetic model for host testing and coordinate verification.

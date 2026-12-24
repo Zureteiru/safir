@@ -48,13 +48,25 @@ typedef struct SafirHookBp {
     uint32_t id;        /* caller's id (the script's hook key) */
     uint8_t armed;      /* the break instruction is in memory */
     uint8_t rearm;      /* no single step: put the break back later (safir_hook_engine_rearm) */
+    uint16_t hot;       /* hits since `since` (safir_hook_engine_busy) */
+    uint16_t rest_ms;   /* the last rest; 0 = the hook is calm */
+    uint64_t since;
+    uint64_t rest_until; /* 0 = no rest */
 } SafirHookBp;
+
+/* Each hit stops the game twice. A hook in code that runs without a pause (流行り神 1・2・3パック draws
+ * every character again and again) would take the time of the game and of the whole console: after
+ * BUSY_HITS hits in less than BUSY_MS it rests, longer each time until it is calm again. */
+#define SAFIR_HOOK_BUSY_HITS 600
+#define SAFIR_HOOK_BUSY_MS 2000
+#define SAFIR_HOOK_REST_MS 500
+#define SAFIR_HOOK_REST_MAX_MS 16000
 
 typedef struct SafirHookEngine {
     SafirHookOps ops;
     SafirHookBp bp[SAFIR_HOOK_MAX_BP];
     unsigned n;
-    unsigned hits, steps, lost; /* counters for the log */
+    unsigned hits, steps, lost, rests; /* counters for the log */
 } SafirHookEngine;
 
 typedef enum SafirHookEvent {
@@ -83,6 +95,12 @@ void safir_hook_engine_restore_all(SafirHookEngine *e);
  * how many were put back. */
 unsigned safir_hook_engine_rearm(SafirHookEngine *e);
 
+/* Call at each hit. true: this hook fires too often and rests from now on; the original instruction
+ * stays in place until safir_hook_engine_wake() finds the rest over (call it now and then). */
+bool safir_hook_engine_busy(SafirHookEngine *e, int bp, uint64_t now_ms);
+/* Returns true while a hook rests. */
+bool safir_hook_engine_wake(SafirHookEngine *e, uint64_t now_ms);
+
 /* Threads still stepping over a hooked instruction (wait for their events before detaching). */
 unsigned safir_hook_engine_pending_steps(const SafirHookEngine *e);
 
@@ -108,8 +126,16 @@ typedef struct SafirHookReloc {
 /* 1 when line is a relocation (r filled). */
 int safir_hook_reloc_parse(const char *line, SafirHookReloc *r);
 
+/* One line of hooks/index.txt: "<title id> <script>[ arena=<KB>][ ver=<version>]". arena= marks a
+ * script that needs more script memory than SAFIR_JS_ARENA_BYTES; ver= one for that game version
+ * only, because the title's plain script does not have it. Returns 0 when the line is not for this
+ * title and version, 1 for the plain script, 2 for the version's own (better). ver "" = not known.
+ * script and arena_kb are written only when the result is not 0. */
+int safir_hook_index_line(const char *line, const char *title, const char *ver, char *script, size_t cap, unsigned *arena_kb);
+
 #define SAFIR_HOOK_TEXT_MAX 640     /* codepoints, all lines */
 #define SAFIR_HOOK_JOIN_MS 200      /* pieces closer than this are one message (agent '200+') */
+#define SAFIR_HOOK_GROW_MAX 4       /* a game that types its text: characters one step may add to a line */
 #define SAFIR_HOOK_KANJI_NAME_MAX 8 /* a kanji-only line this short is kept (a speaker name) */
 
 typedef struct SafirHookText {
@@ -123,12 +149,14 @@ void safir_hook_text_reset(SafirHookText *t);
 
 /* Adds one string a handler returned (UTF-8). Markup is removed, every line without Japanese
  * is dropped (the English and Chinese passes some games make), a line already in the message
- * is not added twice, and a piece more than join_ms after the last one starts a new message.
+ * is not added twice, a piece that is the last line plus a few characters replaces it (the game
+ * types its text), and a piece more than join_ms after the last one starts a new message.
  * Returns true when the text changed. */
 bool safir_hook_text_push(SafirHookText *t, const char *utf8, size_t len, uint64_t now_ms, uint32_t join_ms);
 
 /* Cleans one line in place (codepoints): drops control characters and ASCII markup such as
- * <tags>, {tags} and [tags], trims spaces. Returns the new length. */
+ * <tags>, {tags} and [tags], turns a dash in parts (㊤㊥㊦) into one, trims spaces. Returns the
+ * new length. */
 size_t safir_hook_clean_line(uint32_t *cps, size_t n);
 
 /* Japanese: has kana, or is a short kanji-only line (a name). */

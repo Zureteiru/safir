@@ -1,7 +1,8 @@
 # make_sd_package.ps1 - lays out everything safir needs on the SD card, ready to copy in one go:
 #   sd_package\switch\.overlays\safir.ovl
 #   sd_package\switch\safir\dict.bin, VOCR6.2_S_w8.vocr, VOCR6.2_N_w8g2.vocr, textspot8_t64n8c16_w8.vtsp
-#   sd_package\switch\safir\hooks\       (text-hook scripts, 0xDC00/scripts, MIT)
+#   sd_package\switch\safir\names.bin    (people, places and game characters, when it is built)
+#   sd_package\switch\safir\hooks\       (text-hook scripts, 0xDC00/scripts, MIT, and LunaHook, GPL-3.0)
 #   sd_package\config\safir\config.ini   (every option)
 # Copy the config and switch folders in sd_package onto the SD card root, replacing existing
 # files. Only files whose contents changed are rewritten, so timestamps show what is new.
@@ -35,6 +36,10 @@ Sync-File dist\pitch.bin "$pkg\switch\safir\pitch.bin"
 Sync-File tools\pitch-license.txt "$pkg\switch\safir\pitch-license.txt"
 Sync-File dist\unidic-license.txt "$pkg\switch\safir\unidic-license.txt"
 Sync-File tools\dictionary-license.txt "$pkg\switch\safir\dictionary-license.txt"
+if (Test-Path dist\names.bin) { # people, places and game characters: python tools\build_names.py
+    Sync-File dist\names.bin "$pkg\switch\safir\names.bin"
+    Sync-File tools\names-license.txt "$pkg\switch\safir\names-license.txt"
+} else { Write-Host "NOTE: no dist\names.bin (python tools\build_names.py): the package has no name dictionary" -ForegroundColor Yellow }
 Sync-File dist\VOCR6.2_S_w8.vocr "$pkg\switch\safir\VOCR6.2_S_w8.vocr"
 Sync-File dist\VOCR6.2_N_w8g2.vocr "$pkg\switch\safir\VOCR6.2_N_w8g2.vocr"
 Sync-File dist\textspot8_t64n8c16_w8.vtsp "$pkg\switch\safir\textspot8_t64n8c16_w8.vtsp"

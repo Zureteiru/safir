@@ -155,7 +155,7 @@ static bool wait_connected(int s, int timeout_ms) {
     return getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
 }
 
-int safir_net_post(const char *host, uint16_t port, const char *req, size_t req_len, char *resp, size_t cap,
+int safir_net_send(const char *host, uint16_t port, SafirNetSource next, void *user, char *resp, size_t cap,
                    int timeout_ms) {
     if (cap) resp[0] = '\0';
     struct sockaddr_in to;
@@ -171,13 +171,19 @@ int safir_net_post(const char *host, uint16_t port, const char *req, size_t req_
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     bool ok = set_nonblocking(s, true);
     if (ok && connect(s, (struct sockaddr *)&to, sizeof(to)) != 0 && errno != EINPROGRESS) ok = false;
-    if (ok) ok = wait_connected(s, timeout_ms) && set_nonblocking(s, false);
-    for (size_t sent = 0; ok && sent < req_len;) {
-        const ssize_t n = send(s, req + sent, req_len - sent, 0);
-        if (n <= 0) ok = false;
-        else sent += (size_t)n;
+    if (ok) ok = wait_connected(s, timeout_ms < 3000 ? timeout_ms : 3000) && set_nonblocking(s, false);
+    while (ok && !s_cancel) {
+        const char *p = NULL;
+        const long len = next(user, &p);
+        if (len == 0) break;
+        if (len < 0) ok = false;
+        for (long sent = 0; ok && sent < len;) {
+            const ssize_t n = send(s, p + sent, (size_t)(len - sent), 0);
+            if (n <= 0) ok = false;
+            else sent += (long)n;
+        }
     }
-    if (!ok) {
+    if (!ok || s_cancel) {
         close(s);
         return -1;
     }

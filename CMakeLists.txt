@@ -103,6 +103,9 @@ if (SAFIR_TARGET STREQUAL "HOST")
         tests/test_prescan.cpp
         tests/test_anki.cpp
         tests/test_hook.cpp
+        tests/test_hook_find.cpp
+        tests/test_history.cpp
+        tests/test_names.cpp
         tests/test_fix.cpp
         tests/bench_hotpaths.cpp
         switch/mock_libnx.c
@@ -126,7 +129,14 @@ if (SAFIR_TARGET STREQUAL "HOST")
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.cache/models/VOCR6.2_N_w8g2.vocr)
         configure_file(${CMAKE_CURRENT_SOURCE_DIR}/.cache/models/VOCR6.2_N_w8g2.vocr ${CMAKE_BINARY_DIR}/real_model_n.vocr COPYONLY)
     endif()
-    add_test(NAME safir_ledger_tests COMMAND safir_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    # The parts of safir_tests as tests of their own, so ctest -j can run them at the same time.
+    add_test(NAME safir_ledger_tests COMMAND safir_tests rest WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME safir_soak_tests COMMAND safir_tests soak WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME safir_bench_tests COMMAND safir_tests bench WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(safir_bench_tests PROPERTIES RUN_SERIAL TRUE) # it checks times
+    foreach(part RANGE 0 7)
+        add_test(NAME safir_ocr_tests_${part} COMMAND safir_tests ocr ${part} 8 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endforeach()
     if (NOT MSVC)
         add_executable(safir_hook_js_tests tests/test_hook_js.cpp)
         target_compile_definitions(safir_hook_js_tests PRIVATE SAFIR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -164,6 +174,9 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
 
     message(STATUS "Found devkitPro libnx at: ${DEVKITPRO}/libnx")
 
+    # Nothing here throws or catches: no unwind tables (60 KB of the overlay's heap).
+    add_compile_options(-fno-asynchronous-unwind-tables -fno-unwind-tables $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+
     set(LIBTESLA_INCLUDE_DIRS "")
     if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/libtesla/include")
         list(APPEND LIBTESLA_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/libtesla/include")
@@ -183,6 +196,11 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     set_source_files_properties(${PICOJPEG_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-unused-function")
     list(APPEND CORE_SOURCES ${PICOJPEG_SOURCES})
     set_source_files_properties(${MQJS_SOURCES} ${HOOKJS_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;-D_GNU_SOURCE;-Os")
+    # Files, network and hook control: no hot loops, and the program's size is taken from the overlay's
+    # heap, so small counts (the step between the large and the small popup is one 4 KB page wide).
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/anki/safir_anki.c ${CMAKE_CURRENT_SOURCE_DIR}/core/fix/safir_fix.c
+        switch/anki_net.c switch/fix_net.c switch/dict_update.c switch/games_ini.c switch/text_hook.c switch/dev_cmd.c
+        PROPERTIES COMPILE_OPTIONS "-Os")
     list(APPEND CORE_SOURCES ${MQJS_SOURCES})
     add_library(safir_core STATIC ${CORE_SOURCES})
     target_include_directories(safir_core PUBLIC
@@ -197,6 +215,9 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     add_library(safir_switch STATIC
         switch/games_ini.c
         switch/anki_net.c
+        switch/cpu_boost.c
+        switch/scan_threads.c
+        switch/screen_tap.c
         switch/fix_net.c
         switch/dict_update.c
         switch/text_hook.c
@@ -213,6 +234,13 @@ elseif (SAFIR_TARGET STREQUAL "SWITCH")
     add_executable(safir.elf
         switch/main_ovl.cpp
     )
+    # Private test build: event log and the cmd file (switch/dev_cmd.h). Never in a release.
+    option(SAFIR_DEV "Diagnostics for tests on a console" OFF)
+    if (SAFIR_DEV)
+        target_sources(safir.elf PRIVATE switch/dev_cmd.c)
+        target_compile_definitions(safir_switch PRIVATE SAFIR_DEV)
+        target_compile_definitions(safir.elf PRIVATE SAFIR_DEV)
+    endif()
     set_target_properties(safir.elf PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

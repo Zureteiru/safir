@@ -94,6 +94,15 @@ size_t safir_hook_clean_line(uint32_t *c, size_t n) {
         if (m) { i += m; continue; }
         const uint32_t ch = c[i++];
         if (ch < 0x20 || ch == 0x7F || (ch >= 0x80 && ch < 0xA0) || ch == 0xFEFF || ch == 0xFFFD) continue;
+        if (ch == 0x32A4) { /* Nippon Ichi's fonts draw a long dash as its parts: ㊤ ㊥.. ㊦ */
+            size_t end = i;
+            while (end < n && c[end] == 0x32A5) end++;
+            if (end < n && c[end] == 0x32A6) {
+                for (size_t k = end + 2 - i; k > 0; --k) c[w++] = 0x2015;
+                i = end + 1;
+                continue;
+            }
+        }
         c[w++] = ch;
     }
     size_t a = 0;
@@ -117,6 +126,14 @@ static bool has_line(const SafirHookText *t, const uint32_t *l, size_t n) {
     return false;
 }
 
+/* Start of the message's last line when l is that line and a few characters more, else t->n. */
+static size_t grown_line(const SafirHookText *t, const uint32_t *l, size_t n) {
+    size_t s = t->n;
+    while (s > 0 && t->cps[s - 1] != '\n') s--;
+    const size_t old = t->n - s;
+    return old > 0 && n > old && n - old <= SAFIR_HOOK_GROW_MAX && memcmp(t->cps + s, l, old * sizeof(uint32_t)) == 0 ? s : t->n;
+}
+
 bool safir_hook_text_push(SafirHookText *t, const char *utf8, size_t len, uint64_t now_ms, uint32_t join_ms) {
     static const size_t kMax = 512;
     uint32_t in[512];
@@ -135,9 +152,11 @@ bool safir_hook_text_push(SafirHookText *t, const char *utf8, size_t len, uint64
             started = true;
         }
         if (has_line(t, l, ln)) continue;
-        const size_t need = (t->n ? 1 : 0) + ln;
-        if (t->n + need > SAFIR_HOOK_TEXT_MAX) break;
-        if (t->n) t->cps[t->n++] = '\n';
+        const size_t at = grown_line(t, l, ln);
+        const bool grows = at < t->n;
+        if (at + (at && !grows ? 1 : 0) + ln > SAFIR_HOOK_TEXT_MAX) break;
+        t->n = (uint16_t)at;
+        if (at && !grows) t->cps[t->n++] = '\n';
         memcpy(t->cps + t->n, l, ln * sizeof(uint32_t));
         t->n = (uint16_t)(t->n + ln);
         changed = true;

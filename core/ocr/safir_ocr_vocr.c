@@ -1,3 +1,4 @@
+#include "safir_fit.h"
 #include "safir_ocr.h"
 #include "safir_crop.h"
 #include "safir_ledger.h"
@@ -206,9 +207,16 @@ typedef struct SafirVocrContext {
     bool split;
     uint32_t hole_off, hole_len, total;
     uint8_t *chunk;            /* one chunk of head rows: int8 weights, scales, biases */
+    uint8_t *chunk2;           /* a second one, or NULL: read while the first is computed */
+    size_t chunk_cap;          /* cut model: bytes of each */
+    float *cut_x;              /* cut model: queue_frames x the widest layer, floats */
     unsigned chunk_blocks;     /* 8-row blocks per chunk */
     uint8_t *queue;            /* head input and head results for a batch of lines */
     unsigned queue_frames;
+    /* Cut model (vocr_load_cut): only the front of the network is in memory, the layers from vm.cut on
+     * are streamed as the head is (cut_pass). Their working memory lies over the front's weights. */
+    bool cut, front_gone;      /* front_gone: the weights must be read again before the next line */
+    vocr_model front;          /* vm up to the cut; what the lines run through */
     size_t lend_bytes;         /* blob .. end of queue: what safir_ocr_vocr_lend_weights lends */
     uint8_t *ext;              /* caller's model memory (safir_ocr_vocr_set_model_memory), or NULL */
     size_t ext_cap, ext_used;
@@ -372,7 +380,13 @@ static bool real_recognize_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8
  * batch of lines instead of living in RAM. vocr_head_block gives the same bits as the in-memory head. */
 #define STREAM_CHUNK_BYTES (48u * 1024u)           /* int8 head rows per read */
 #define STREAM_QUEUE_FRAMES (2u * REAL_MAX_FRAMES) /* frames of head input per batch (>= one line) */
+#define STREAM_QUEUE_MAX (4u * REAL_MAX_FRAMES)    /* with room to spare: a full page in one head pass */
 #define STREAM_TOPK 4u
+/* A cut model's layers after the front (the Large model: 5 x 576). */
+#define CUT_MAX_KW 5u
+#define CUT_MAX_COUT 576u
+#define CUT_MIN_CHUNK (14u * 1024u) /* at least the Large model's depthwise weights */
+#define VOCR_T_DW 2u
 static bool s_stream_head = true;
 static unsigned char s_hdr[4096]; /* header and op table of a model file */
 
@@ -408,14 +422,19 @@ static size_t queue_bytes(unsigned K, unsigned frames) {
            a16((size_t)frames * STREAM_TOPK * 4u) + a16((size_t)frames * STREAM_TOPK * 2u);
 }
 
+/* The model whose vocr_run fills the queue: all layers but the head, or the front of a cut model. */
+static const vocr_model *body_model(const SafirVocrContext *ctx) { return ctx->cut ? &ctx->front : &ctx->vm; }
+
 static QueueView queue_view(const SafirVocrContext *ctx) {
-    const unsigned K = ctx->vm.op[ctx->vm.n_ops - 1].k, F = ctx->queue_frames;
+    const vocr_model *b = body_model(ctx);
+    const unsigned K = b->op[b->n_ops - 1].k, F = ctx->queue_frames;
     uint8_t *p = ctx->queue;
     QueueView v;
     v.q16 = (int16_t *)(void *)p;
     p += a16((size_t)F * K * 2u);
     v.s16 = (float *)(void *)p;
     p += a16((size_t)F * 4u);
+    if (ctx->cut) p = (uint8_t *)ctx->blob; /* the results lie over the front's weights */
     v.bestv = (float *)(void *)p;
     p += a16((size_t)F * 4u);
     v.besti = (uint16_t *)(void *)p;
@@ -453,6 +472,59 @@ static bool read_split(FILE *f, uint8_t *buf, uint32_t hole_off, uint32_t hole_l
     return fread(buf + hole_off, 1, tail, f) == tail;
 }
 
+/* A cut model in `cap` bytes: [front's weights | rest of the blob (vocabulary)] [queue]. During cut_pass
+ * the front's part holds the head's results, x and two chunks instead. False: it does not fit, or the
+ * model has no layers to stream. s_hdr holds the file's first hn bytes. */
+typedef struct CutPlan {
+    unsigned cut, frames, wide; /* wide: the widest streamed layer */
+    uint32_t off, len, total;
+    size_t body, queue, x_at, chunk; /* bytes; x_at and the chunks after it are offsets into the front */
+} CutPlan;
+
+static size_t cut_results(unsigned F) {
+    return 16u + a16((size_t)F * 4u) + a16((size_t)F * 2u) + a16((size_t)F * STREAM_TOPK * 4u) + a16((size_t)F * STREAM_TOPK * 2u);
+}
+
+static bool cut_plan(size_t hn, long fsize, size_t cap, CutPlan *p) {
+    memset(p, 0, sizeof(*p));
+    if (vocr_cut_span(s_hdr, hn, &p->cut, &p->off, &p->len, &p->total) != VOCR_OK || p->total > (uint32_t)fsize) return false;
+    const unsigned char *ops = s_hdr + hdr32(s_hdr + 28);
+    const unsigned n_ops = (unsigned)(s_hdr[22] | s_hdr[23] << 8);
+    const unsigned K = (unsigned)(ops[64u * p->cut + 32] | ops[64u * p->cut + 33] << 8);
+    for (unsigned i = p->cut; i + 1u < n_ops; ++i) {
+        const unsigned char *o = ops + 64u * i;
+        const unsigned N = (unsigned)(o[10] | o[11] << 8);
+        if (N > CUT_MAX_COUT || o[3] > CUT_MAX_KW) return false;
+        if (N > p->wide) p->wide = N;
+    }
+    p->body = a16((size_t)p->total - p->len);
+    for (unsigned F = STREAM_QUEUE_MAX; F >= REAL_MAX_FRAMES; F -= 16u) {
+        p->queue = a16((size_t)F * K * 2u) + a16((size_t)F * 4u);
+        p->x_at = cut_results(F);
+        const size_t x_end = p->x_at + a16((size_t)F * p->wide * 4u);
+        if (p->body + p->queue + 16u > cap || x_end + 2u * CUT_MIN_CHUNK > p->off) continue;
+        p->frames = F;
+        p->chunk = ((p->off - x_end) / 2u) & ~(size_t)15u;
+        return true;
+    }
+    return false;
+}
+
+/* Bytes the model at path needs at least, when its last layers are streamed as well; 0: no such model. */
+size_t safir_ocr_vocr_cut_bytes(const char *path) {
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return 0;
+    const size_t n = fread(s_hdr, 1, sizeof(s_hdr), f);
+    long fsize = -1;
+    if (fseek(f, 0, SEEK_END) == 0) fsize = ftell(f);
+    fclose(f);
+    CutPlan p;
+    if (fsize <= 80 || !s_stream_head || !cut_plan(n, fsize, (size_t)-1 / 2, &p)) return 0;
+    const unsigned char *ops = s_hdr + hdr32(s_hdr + 28);
+    const unsigned K = (unsigned)(ops[64u * p.cut + 32] | ops[64u * p.cut + 33] << 8);
+    return p.body + a16((size_t)REAL_MAX_FRAMES * K * 2u) + a16((size_t)REAL_MAX_FRAMES * 4u) + 32u;
+}
+
 /* POOL_OCR_WEIGHTS bytes the model at path needs after the backend (blob, chunk and queue), or 0. */
 size_t safir_ocr_vocr_weights_bytes(const char *path) {
     FILE *f = path ? fopen(path, "rb") : NULL;
@@ -470,37 +542,203 @@ size_t safir_ocr_vocr_weights_bytes(const char *path) {
     return a16((size_t)total - len) + chunk_bytes(K, chunk_blocks_for(K)) + queue_bytes(K, STREAM_QUEUE_FRAMES) + 64u;
 }
 
-/* The head over the queue's first nf frames, streamed from the file chunk by chunk. */
-static bool head_pass(SafirVocrContext *ctx, unsigned nf) {
-    const vocr_model *m = &ctx->vm;
-    const unsigned K = m->op[m->n_ops - 1].k, NB = m->op[m->n_ops - 1].cout_pad / 8u, CB = ctx->chunk_blocks;
-    QueueView v = queue_view(ctx);
-    for (unsigned f = 0; f < nf; ++f) {
-        v.bestv[f] = -INFINITY;
-        v.besti[f] = 0;
-        for (unsigned j = 0; j < STREAM_TOPK; ++j) {
-            v.tl[f * STREAM_TOPK + j] = -INFINITY;
-            v.tc[f * STREAM_TOPK + j] = 0;
+/* The head over the queue's first nf frames, streamed from the file chunk by chunk. Each worker
+ * computes its own frames, HEAD_PART at a time, so the result does not depend on who runs what.
+ * With a second chunk, the next one is read while the workers compute this one. */
+#define HEAD_PART 32u /* a multiple of vocr_head_block's NEON batch */
+static SafirOcrRunner s_runner = NULL;
+static int s_runner_workers = 1;
+
+typedef struct StreamRun {
+    const vocr_model *m;
+    QueueView v;
+    FILE *f;
+    unsigned op;        /* the layer: the head, or a pointwise layer of a cut model */
+    float *x;           /* that layer's output (and residual input), or NULL */
+    uint8_t *buf[2];    /* chunk b goes to buf[b % 2] */
+    unsigned K, NB, CB, nf;
+    unsigned chunk;     /* the chunk being computed */
+    int next;           /* the chunk item 0 reads, or -1: item 0 is a part */
+    bool read_ok, run_ok;
+} StreamRun;
+
+static bool stream_read(StreamRun *r, unsigned chunk) {
+    const vocr_model *m = r->m;
+    const unsigned b0 = chunk * r->CB, nb = r->NB - b0 < r->CB ? r->NB - b0 : r->CB;
+    const size_t qn = (size_t)nb * r->K * 8u, sn = (size_t)nb * 32u;
+    uint8_t *q = r->buf[chunk & 1u], *sc = q + a16((size_t)r->CB * r->K * 8u), *bi = sc + (size_t)r->CB * 32u;
+    return fseek(r->f, (long)(m->ext_w[r->op] + (size_t)b0 * r->K * 8u), SEEK_SET) == 0 && fread(q, 1, qn, r->f) == qn &&
+           fseek(r->f, (long)(m->ext_s[r->op] + (size_t)b0 * 32u), SEEK_SET) == 0 && fread(sc, 1, sn, r->f) == sn &&
+           (!m->ext_b[r->op] || (fseek(r->f, (long)(m->ext_b[r->op] + (size_t)b0 * 32u), SEEK_SET) == 0 &&
+                                 fread(bi, 1, sn, r->f) == sn));
+}
+
+static void stream_item(void *user, int worker, int index) {
+    StreamRun *r = (StreamRun *)user;
+    (void)worker;
+    if (r->next >= 0) {
+        if (index == 0) {
+            r->read_ok = stream_read(r, (unsigned)r->next);
+            return;
+        }
+        index--;
+    }
+    const unsigned f0 = (unsigned)index * HEAD_PART, n = r->nf - f0 < HEAD_PART ? r->nf - f0 : HEAD_PART;
+    const unsigned b0 = r->chunk * r->CB, nb = r->NB - b0 < r->CB ? r->NB - b0 : r->CB;
+    const uint8_t *q = r->buf[r->chunk & 1u];
+    const float *sc = (const float *)(const void *)(q + a16((size_t)r->CB * r->K * 8u));
+    const float *bi = r->m->ext_b[r->op] ? sc + (size_t)r->CB * 8u : NULL;
+    const int16_t *q16 = r->v.q16 + (size_t)f0 * r->K;
+    const int rc = r->x ? vocr_pw_frames(r->m, r->op, q16, r->v.s16 + f0, n, (const int8_t *)q, sc, bi, b0, nb,
+                                         r->x + (size_t)f0 * r->m->op[r->op].cout)
+                        : vocr_head_block(r->m, q16, r->v.s16 + f0, n, (const int8_t *)q, sc, bi, b0, nb,
+                                          r->v.bestv + f0, r->v.besti + f0, STREAM_TOPK,
+                                          r->v.tl + (size_t)f0 * STREAM_TOPK, r->v.tc + (size_t)f0 * STREAM_TOPK);
+    if (rc != VOCR_OK) r->run_ok = false; /* read after the runner has joined its helpers */
+}
+
+static void run_items(SafirOcrItem item, void *user, int items) {
+    if (s_runner && s_runner_workers > 1 && items > 1) {
+        s_runner(item, user, items, items < s_runner_workers ? items : s_runner_workers);
+    } else {
+        for (int i = items - 1; i >= 0; --i) item(user, 0, i);
+    }
+}
+
+/* One layer over the queue's first nf frames: the head (x NULL), or a pointwise layer into x. */
+static bool stream_op(SafirVocrContext *ctx, FILE *f, unsigned op, unsigned nf, float *x) {
+    StreamRun r;
+    memset(&r, 0, sizeof(r));
+    r.m = &ctx->vm;
+    r.v = queue_view(ctx);
+    r.f = f;
+    r.op = op;
+    r.x = x;
+    r.K = r.m->op[op].k;
+    r.NB = r.m->op[op].cout_pad / 8u;
+    /* a cut model's layers have different widths: as many blocks as the chunk's bytes hold */
+    r.CB = ctx->cut ? (unsigned)((ctx->chunk_cap - 16u) / (r.K * 8u + 64u)) : ctx->chunk_blocks;
+    r.nf = nf;
+    r.buf[0] = ctx->chunk;
+    r.buf[1] = ctx->chunk2 ? ctx->chunk2 : ctx->chunk;
+    r.run_ok = true;
+    const unsigned chunks = (r.NB + r.CB - 1u) / r.CB;
+    const int parts = (int)((nf + HEAD_PART - 1u) / HEAD_PART);
+    r.read_ok = stream_read(&r, 0);
+    for (unsigned c = 0; c < chunks && r.read_ok && r.run_ok; ++c) {
+        const bool more = c + 1u < chunks;
+        r.chunk = c;
+        r.next = more && ctx->chunk2 ? (int)(c + 1u) : -1;
+        run_items(stream_item, &r, parts + (r.next >= 0));
+        if (more && r.next < 0) r.read_ok = stream_read(&r, c + 1u);
+    }
+    return r.read_ok && r.run_ok;
+}
+
+/* A cut model's layers between the front and the head. Each keeps one row of floats per frame (x)
+ * or its int16 copy (the queue), never more than two layers' worth. */
+typedef struct CutRun {
+    const vocr_model *m;
+    QueueView v;
+    unsigned op, nf;
+    const float *w, *b;       /* a depthwise layer's weights */
+    const unsigned *line;     /* first frame of each line, then nf */
+    float *x;
+} CutRun;
+
+/* Frames of a depthwise layer (it sees its neighbours in the line, zeros beyond), quantised for the next. */
+static void cut_dw_item(void *user, int worker, int index) {
+    (void)worker;
+    const CutRun *r = (const CutRun *)user;
+    const vocr_op *op = &r->m->op[r->op];
+    const unsigned C = op->cout, kw = op->kw, pw = op->pw;
+    const unsigned f0 = (unsigned)index * HEAD_PART, f1 = r->nf - f0 < HEAD_PART ? r->nf : f0 + HEAD_PART;
+    float win[CUT_MAX_KW * CUT_MAX_COUT], out[CUT_MAX_COUT];
+    unsigned l = 0;
+    for (unsigned f = f0; f < f1; ++f) {
+        while (f >= r->line[l + 1]) ++l;
+        const int a = (int)f - (int)pw;
+        const float *src = r->x + (ptrdiff_t)a * (ptrdiff_t)C;
+        if (a < (int)r->line[l] || a + (int)kw > (int)r->line[l + 1]) { /* the line's ends */
+            for (unsigned k = 0; k < kw; ++k) {
+                const int q = a + (int)k;
+                if (q < (int)r->line[l] || q >= (int)r->line[l + 1]) memset(win + (size_t)k * C, 0, C * sizeof(float));
+                else memcpy(win + (size_t)k * C, r->x + (size_t)q * C, C * sizeof(float));
+            }
+            src = win;
+        }
+        (void)vocr_dw_frame(r->m, r->op, r->w, r->b, src, out);
+        vocr_quant16(out, C, 1, r->v.q16 + (size_t)f * C, r->v.s16 + f);
+    }
+}
+
+static void cut_quant_item(void *user, int worker, int index) {
+    (void)worker;
+    const CutRun *r = (const CutRun *)user;
+    const unsigned N = r->m->op[r->op].cout;
+    const unsigned f0 = (unsigned)index * HEAD_PART, n = r->nf - f0 < HEAD_PART ? r->nf - f0 : HEAD_PART;
+    vocr_quant16(r->x + (size_t)f0 * N, N, n, r->v.q16 + (size_t)f0 * N, r->v.s16 + f0);
+}
+
+/* The queue holds the cut layer's input; afterwards the head's. */
+static bool cut_pass(SafirVocrContext *ctx, FILE *f, unsigned nf, const unsigned *line) {
+    CutRun r;
+    memset(&r, 0, sizeof(r));
+    r.m = &ctx->vm;
+    r.v = queue_view(ctx);
+    r.nf = nf;
+    r.line = line;
+    r.x = ctx->cut_x;
+    const int parts = (int)((nf + HEAD_PART - 1u) / HEAD_PART);
+    ctx->front_gone = true;
+    for (unsigned i = r.m->cut; i + 1u < r.m->n_ops; ++i) {
+        const vocr_op *op = &r.m->op[i];
+        r.op = i;
+        if (op->type == VOCR_T_DW) {
+            const size_t wn = (size_t)op->k * op->cout * 4u, bn = (size_t)op->cout * 4u;
+            r.w = (const float *)(const void *)ctx->chunk;
+            r.b = r.m->ext_b[i] ? (const float *)(const void *)(ctx->chunk + a16(wn)) : NULL;
+            if (fseek(f, (long)r.m->ext_w[i], SEEK_SET) != 0 || fread(ctx->chunk, 1, wn, f) != wn ||
+                (r.b && (fseek(f, (long)r.m->ext_b[i], SEEK_SET) != 0 || fread(ctx->chunk + a16(wn), 1, bn, f) != bn)))
+                return false;
+            run_items(cut_dw_item, &r, parts);
+        } else {
+            if (!stream_op(ctx, f, i, nf, r.x)) return false;
+            if (r.m->op[i + 1u].type != VOCR_T_DW) run_items(cut_quant_item, &r, parts);
         }
     }
+    return true;
+}
+
+/* A cut model's front, read again after the last batch's cut_pass worked over it. */
+static bool front_ready(SafirVocrContext *ctx) {
+    if (!ctx->cut || !ctx->front_gone) return true;
+    FILE *f = fopen(ctx->blob_path, "rb");
+    const bool ok = f && fread(ctx->blob, 1, ctx->hole_off, f) == ctx->hole_off;
+    if (f) fclose(f);
+    if (!ok) OCR_ERR("re-reading the model's front failed (%s)", ctx->blob_path);
+    ctx->front_gone = !ok;
+    return ok;
+}
+
+/* line: first frame of each line in the queue, then nf (only a cut model needs it). */
+static bool head_pass(SafirVocrContext *ctx, unsigned nf, const unsigned *line) {
     FILE *f = fopen(ctx->blob_path, "rb");
     if (!f) {
         OCR_ERR("head: fopen %s failed", ctx->blob_path);
         return false;
     }
-    int8_t *q = (int8_t *)(void *)ctx->chunk;
-    float *sc = (float *)(void *)(ctx->chunk + a16((size_t)CB * K * 8u));
-    float *bi = sc + (size_t)CB * 8u;
-    bool ok = true;
-    for (unsigned b0 = 0; b0 < NB && ok; b0 += CB) {
-        const unsigned nb = NB - b0 < CB ? NB - b0 : CB;
-        const size_t qn = (size_t)nb * K * 8u, sn = (size_t)nb * 32u;
-        ok = fseek(f, (long)(m->head_w_off + (size_t)b0 * K * 8u), SEEK_SET) == 0 && fread(q, 1, qn, f) == qn &&
-             fseek(f, (long)(m->head_s_off + (size_t)b0 * 32u), SEEK_SET) == 0 && fread(sc, 1, sn, f) == sn &&
-             fseek(f, (long)(m->head_b_off + (size_t)b0 * 32u), SEEK_SET) == 0 && fread(bi, 1, sn, f) == sn &&
-             vocr_head_block(m, v.q16, v.s16, nf, q, sc, bi, b0, nb, v.bestv, v.besti, STREAM_TOPK, v.tl,
-                             v.tc) == VOCR_OK;
+    bool ok = !ctx->cut || cut_pass(ctx, f, nf, line);
+    const QueueView v = queue_view(ctx);
+    for (unsigned k = 0; k < nf; ++k) {
+        v.bestv[k] = -INFINITY;
+        v.besti[k] = 0;
+        for (unsigned j = 0; j < STREAM_TOPK; ++j) {
+            v.tl[k * STREAM_TOPK + j] = -INFINITY;
+            v.tc[k * STREAM_TOPK + j] = 0;
+        }
     }
+    ok = ok && stream_op(ctx, f, ctx->vm.n_ops - 1u, nf, NULL);
     fclose(f);
     if (!ok) OCR_ERR("head: read or run failed (%s)", ctx->blob_path);
     return ok;
@@ -511,7 +749,7 @@ static bool head_pass(SafirVocrContext *ctx, unsigned nf) {
 static int run_selftest(SafirVocrContext *ctx) {
     vocr_opts o;
     real_engine_opts(&o);
-    size_t need = vocr_arena_bytes(&ctx->vm, &o);
+    size_t need = vocr_arena_bytes(body_model(ctx), &o);
     size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
     void *arena = safir_alloc(POOL_OCR_SCRATCH, need);
     if (!arena) {
@@ -519,7 +757,7 @@ static int run_selftest(SafirVocrContext *ctx) {
         return 0;
     }
     vocr_ctx vc;
-    int rc = vocr_init(&vc, &ctx->vm, &o, arena, need);
+    int rc = vocr_init(&vc, body_model(ctx), &o, arena, need);
     int pass = 0;
     if (rc == VOCR_OK) {
         char text[128];
@@ -536,17 +774,25 @@ static int run_selftest(SafirVocrContext *ctx) {
     return pass;
 }
 
+/* The blob at `blob`, whole, without its head, or without its last layers (cut). */
+static int parse_model(SafirVocrContext *ctx, const void *blob, size_t bytes) {
+    ctx->front_gone = false;
+    if (!ctx->split) return vocr_load(&ctx->vm, blob, bytes);
+    if (!ctx->cut) return vocr_load_split(&ctx->vm, blob, bytes, ctx->hole_off, ctx->hole_len);
+    const int rc = vocr_load_cut(&ctx->vm, blob, bytes, ctx->vm.cut, ctx->hole_off, ctx->hole_len);
+    return rc == VOCR_OK ? vocr_cut_body(&ctx->vm, &ctx->front) : rc;
+}
+
 /* Parses a real VOCR blob that already sits 16-byte aligned in POOL_OCR_WEIGHTS. */
 static bool real_engine_load(SafirVocrContext *ctx, const void *blob, size_t bytes) {
-    int rc = ctx->split ? vocr_load_split(&ctx->vm, blob, bytes, ctx->hole_off, ctx->hole_len)
-                        : vocr_load(&ctx->vm, blob, bytes);
+    int rc = parse_model(ctx, blob, bytes);
     if (rc != VOCR_OK) {
         OCR_ERR("vocr_load: %s (%d)", vocr_strerror(rc), rc);
         return false;
     }
     vocr_opts o;
     real_engine_opts(&o);
-    size_t need = vocr_arena_bytes(&ctx->vm, &o);
+    size_t need = vocr_arena_bytes(body_model(ctx), &o);
     if (need == 0) {
         OCR_ERR("blob does not support int8 W8I mode");
         return false;
@@ -558,7 +804,7 @@ static bool real_engine_load(SafirVocrContext *ctx, const void *blob, size_t byt
     s_last_load_real = true;
     s_last_selftest = ctx->selftest;
     OCR_ERR("ok: VOCR %u classes, h=%u, arena %zu B, %s, self-test %s",
-            ctx->vm.n_classes, ctx->vm.height, need, ctx->split ? "head streamed" : "head in RAM",
+            ctx->vm.n_classes, ctx->vm.height, need, ctx->cut ? "last layers streamed" : ctx->split ? "head streamed" : "head in RAM",
             ctx->selftest ? "PASS" : "FAIL");
     return true;
 }
@@ -569,7 +815,7 @@ bool safir_ocr_vocr_load_binary(SafirOcrBackend *backend, const void *data, size
     }
     SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
     SafirVocrModel *m = &ctx->model;
-    ctx->split = false; /* an in-memory blob keeps its head */
+    ctx->split = ctx->cut = false; /* an in-memory blob keeps its head */
 
     const uint32_t *u32 = (const uint32_t *)data;
     if (u32[0] != VOCR_MAGIC) {
@@ -679,7 +925,7 @@ bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
     }
 
     SafirVocrContext *sctx = (SafirVocrContext *)backend->userdata;
-    sctx->split = false;
+    sctx->split = sctx->cut = false;
     sctx->ext = ((uintptr_t)s_ext_mem & 15u) ? NULL : s_ext_mem;
     sctx->ext_cap = sctx->ext ? s_ext_cap : 0;
     sctx->ext_used = 0;
@@ -689,12 +935,53 @@ bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
         uint32_t off, len, total;
         if (vocr_head_span(s_hdr, hn, &off, &len, &total) == VOCR_OK && total <= (uint32_t)fsize && hdr_head_k()) {
             const unsigned K = hdr_head_k(), blocks = chunk_blocks_for(K);
-            const size_t body = (size_t)total - len, cb = chunk_bytes(K, blocks),
-                         qb = queue_bytes(K, STREAM_QUEUE_FRAMES);
+            const size_t body = (size_t)total - len, cb = chunk_bytes(K, blocks);
+            size_t qb = queue_bytes(K, STREAM_QUEUE_FRAMES);
             size_t free0 = safir_pool_capacity(POOL_OCR_WEIGHTS) - safir_pool_used(POOL_OCR_WEIGHTS);
             if (sctx->ext) free0 = sctx->ext_cap;
+            CutPlan cp;
+            if (free0 < a16(body) + cb + qb + 48u && cut_plan(hn, fsize, free0, &cp)) {
+                /* Too little memory for all layers but the head: only the front stays in it. */
+                uint8_t *fb = (uint8_t *)model_alloc(sctx, cp.body);
+                uint8_t *qu = fb ? (uint8_t *)model_alloc(sctx, cp.queue) : NULL;
+                const bool ok = qu && read_split(f, fb, cp.off, cp.len, cp.total);
+                fclose(f);
+                if (!ok) {
+                    OCR_ERR("cut model: %s", qu ? "short read" : "out of memory");
+                    return false;
+                }
+                sctx->split = sctx->cut = true;
+                sctx->vm.cut = cp.cut; /* parse_model */
+                sctx->hole_off = cp.off;
+                sctx->hole_len = cp.len;
+                sctx->total = cp.total;
+                sctx->queue = qu;
+                sctx->queue_frames = cp.frames;
+                sctx->cut_x = (float *)(void *)(fb + cp.x_at);
+                sctx->chunk = fb + cp.x_at + a16((size_t)cp.frames * cp.wide * 4u);
+                sctx->chunk2 = sctx->chunk + cp.chunk;
+                sctx->chunk_cap = cp.chunk;
+                sctx->blob = fb;
+                sctx->blob_bytes = (size_t)cp.total - cp.len;
+                sctx->lend_bytes = (size_t)(qu + cp.queue - fb);
+                sctx->lent = false;
+                snprintf(sctx->blob_path, sizeof(sctx->blob_path), "%s", filepath);
+                if (real_engine_load(sctx, fb, sctx->blob_bytes)) return true;
+                sctx->split = sctx->cut = false;
+                return false;
+            }
             uint8_t *sb = (uint8_t *)model_alloc(sctx, a16(body));
             uint8_t *ch = sb ? (uint8_t *)model_alloc(sctx, cb) : NULL;
+            /* The caller's memory can be larger than the model needs: then a second chunk, and a
+             * queue as long as fits. The pool is sized to safir_ocr_vocr_weights_bytes. */
+            uint8_t *ch2 = NULL;
+            unsigned qf = STREAM_QUEUE_FRAMES;
+            if (ch && sctx->ext) {
+                if (sctx->ext_cap - sctx->ext_used >= cb + qb + 32u) ch2 = (uint8_t *)model_alloc(sctx, cb);
+                while (qf + 32u <= STREAM_QUEUE_MAX &&
+                       queue_bytes(K, qf + 32u) + 16u <= sctx->ext_cap - sctx->ext_used) qf += 32u;
+                qb = queue_bytes(K, qf);
+            }
             uint8_t *qu = ch ? (uint8_t *)model_alloc(sctx, qb) : NULL;
             if (!qu) {
                 fclose(f);
@@ -714,7 +1001,8 @@ bool safir_ocr_vocr_load_file(SafirOcrBackend *backend, const char *filepath) {
             sctx->chunk = ch;
             sctx->chunk_blocks = blocks;
             sctx->queue = qu;
-            sctx->queue_frames = STREAM_QUEUE_FRAMES;
+            sctx->queue_frames = qf;
+            sctx->chunk2 = ch2;
             sctx->blob = sb;
             sctx->blob_bytes = body;
             sctx->lend_bytes = (size_t)(qu + qb - sb);
@@ -810,8 +1098,7 @@ bool safir_ocr_vocr_restore_weights(SafirOcrBackend *backend) {
         OCR_ERR("re-reading model: short read of %zu B", ctx->blob_bytes);
         return false;
     }
-    int rc = ctx->split ? vocr_load_split(&ctx->vm, ctx->blob, ctx->blob_bytes, ctx->hole_off, ctx->hole_len)
-                        : vocr_load(&ctx->vm, ctx->blob, ctx->blob_bytes);
+    int rc = parse_model(ctx, ctx->blob, ctx->blob_bytes);
     if (rc != VOCR_OK) {
         OCR_ERR("re-reading model: vocr_load: %s (%d)", vocr_strerror(rc), rc);
         return false;
@@ -1135,7 +1422,9 @@ static bool real_recognize_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8
         ex.no_head = 1;
         ex.head_q16 = v.q16;
         ex.head_s16 = v.s16;
-        if (vocr_run(vc, &im, text, text_cap, &ex) != VOCR_OK || !head_pass(ctx, ex.frames)) return false;
+        if (!front_ready(ctx) || vocr_run(vc, &im, text, text_cap, &ex) != VOCR_OK) return false;
+        const unsigned line[2] = { 0, ex.frames };
+        if (!head_pass(ctx, ex.frames, line)) return false;
         vocr_extra dx;
         memset(&dx, 0, sizeof(dx));
         int drc = vocr_head_decode(&ctx->vm, v.besti, ex.frames, v.tl, STREAM_TOPK, text, text_cap, &dx);
@@ -1205,6 +1494,7 @@ static unsigned cell_halves(uint32_t cp) {
  * e.g. a proportional font.
  */
 #define CELL_MAX_COLS 1280
+static uint16_t s_line_prof[CELL_MAX_COLS]; /* ink per column of the line at hand */
 static bool cell_layout_boxes(SafirTextLine *tl, const uint8_t *gray, uint16_t crop_w,
                               const VocrLine *L, uint16_t crop_h, SafirRect region) {
     const unsigned n = tl->char_count;
@@ -1231,7 +1521,7 @@ static bool cell_layout_boxes(SafirTextLine *tl, const uint8_t *gray, uint16_t c
     /* 2. ink profile of the line, polarity-aware: text pixels are well above (light text)
      *    or below (dark text, L->dark) the line's background. A plain |diff| threshold
      *    also caught box gradients and frame edges. */
-    static uint16_t prof[CELL_MAX_COLS];
+    uint16_t *const prof = s_line_prof;
     uint32_t hist[64] = { 0 };
     for (unsigned y = 0; y < L->h; ++y) {
         const uint8_t *row = gray + (size_t)(L->y + y) * crop_w + L->x;
@@ -1306,7 +1596,7 @@ static void snap_char_edges(SafirTextLine *tl, const uint8_t *gray, uint16_t cro
                             uint16_t crop_h, SafirRect region) {
     const unsigned n = tl->char_count;
     if (n == 0 || L->w < 8 || L->h < 4 || L->w > CELL_MAX_COLS || region.w == 0) return;
-    static uint16_t prof[CELL_MAX_COLS];
+    uint16_t *const prof = s_line_prof;
     uint32_t hist[64] = { 0 };
     for (unsigned y = 0; y < L->h; ++y) {
         const uint8_t *row = gray + (size_t)(L->y + y) * crop_w + L->x;
@@ -1371,6 +1661,29 @@ static void snap_char_edges(SafirTextLine *tl, const uint8_t *gray, uint16_t cro
     }
 }
 
+/* The glyphs' own columns (core/layout/safir_fit.c). False keeps the older layouts below. */
+static bool fit_char_boxes(SafirTextLine *tl, const int32_t *centre16, const uint8_t *gray, uint16_t crop_w,
+                           const VocrLine *L, uint16_t crop_h, SafirRect region) {
+    const unsigned n = tl->char_count;
+    if (n == 0 || L->w > SAFIR_FIT_MAX_W || region.w == 0) return false;
+    uint32_t cps[SAFIR_MAX_CHARS_PER_LINE];
+    int32_t centre[SAFIR_MAX_CHARS_PER_LINE];
+    SafirFitSpan f[SAFIR_MAX_CHARS_PER_LINE];
+    for (unsigned i = 0; i < n; ++i) {
+        cps[i] = tl->chars[i].codepoint;
+        centre[i] = centre16[i] - (int32_t)L->x * 16;
+    }
+    if (!safir_fit_line(gray + (size_t)L->y * crop_w + L->x, crop_w, L->w, L->h, L->dark, cps, centre, n, 0, NULL, f))
+        return false;
+    for (unsigned i = 0; i < n; ++i) {
+        map_crop_box_to_screen(&tl->chars[i], L->x + (unsigned)f[i].x0, L->y, (unsigned)(f[i].x1 - f[i].x0), L->h, crop_w,
+                               crop_h, region);
+        tl->glyph[i][0] = (int8_t)((f[i].g0 - f[i].x0) * (int)region.w / (int)crop_w);
+        tl->glyph[i][1] = (int8_t)((f[i].g1 - f[i].x1) * (int)region.w / (int)crop_w);
+    }
+    return true;
+}
+
 /* How far a cell grid has drifted from the glyphs: the median distance between the grid's
  * inner character boundaries and the snapped ones, in hundredths of a cell. On fixed-pitch
  * text the two agree except at a few glyphs with gaps inside (…, ？, い), which the median
@@ -1392,7 +1705,7 @@ static unsigned grid_drift(const SafirRect *grid, const SafirRect *snapped, unsi
  * of identical non-blank frames; its box spans the midpoints to its neighbours' runs. */
 static void emit_char_boxes(const SafirVocrContext *ctx, SafirTextLine *tl, const uint16_t *best,
                             unsigned frames, unsigned resized_w, const VocrLine *L,
-                            uint16_t crop_w, uint16_t crop_h, SafirRect region, float conf) {
+                            uint16_t crop_w, uint16_t crop_h, SafirRect region, float conf, int32_t *centre16) {
     unsigned starts[SAFIR_MAX_CHARS_PER_LINE], ends[SAFIR_MAX_CHARS_PER_LINE];
     uint16_t classes[SAFIR_MAX_CHARS_PER_LINE];
     unsigned n = 0;
@@ -1440,6 +1753,12 @@ static void emit_char_boxes(const SafirVocrContext *ctx, SafirTextLine *tl, cons
         for (unsigned k = 0; k < ncp && tl->char_count < SAFIR_MAX_CHARS_PER_LINE; ++k) {
             unsigned sx0 = x0 + (x1 - x0) * k / ncp;
             unsigned sx1 = x0 + (x1 - x0) * (k + 1) / ncp;
+            /* About where it is, in 1/16 crop columns: the middle of its box, which evens out the
+             * network's steps. A line's first and last box reach to the line's ends, so there it is
+             * the place where the network saw the character. */
+            centre16[tl->char_count] = ncp > 1 || (i > 0 && i + 1 < n)
+                                           ? (int32_t)(sx0 + sx1) * 8
+                                           : (int32_t)(L->x * 16u + ((uint64_t)c2 * 8u * stride * L->w) / resized_w);
             SafirCharBox *cb = &tl->chars[tl->char_count++];
             cb->codepoint = cps[k];
             cb->confidence = conf;
@@ -1487,13 +1806,24 @@ static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, u
                         float min_conf, const uint16_t *best, unsigned frames, unsigned rw, float conf);
 
 /* Lines whose body has run, waiting for one streamed head pass over all of them. */
+static uint64_t (*s_clock_us)(void) = NULL;
+static SafirOcrTimes s_times;
+
+void safir_ocr_vocr_set_runner(SafirOcrRunner run, int workers) {
+    s_runner = run;
+    s_runner_workers = workers < 1 ? 1 : workers > SAFIR_OCR_MAX_WORKERS ? SAFIR_OCR_MAX_WORKERS : workers;
+}
+void safir_ocr_vocr_set_clock(uint64_t (*clock_us)(void)) { s_clock_us = clock_us; }
+const SafirOcrTimes *safir_ocr_vocr_times(void) { return &s_times; }
+static uint64_t clock_now(void) { return s_clock_us ? s_clock_us() : 0; }
+
 typedef struct LineJob {
     VocrLine L;
     const uint8_t *px;
     uint16_t w, h;
     SafirRect screen;
     float min_conf;
-    bool text_filter;
+    bool text_filter, ok;
     unsigned f0, frames, rw;
 } LineJob;
 typedef struct LineBatch {
@@ -1502,13 +1832,100 @@ typedef struct LineBatch {
     unsigned n, used;
 } LineBatch;
 
-static void batch_flush(SafirVocrContext *ctx) {
+/* The bodies of a batch: each job reads its own pixels and writes its own part of the queue, so
+ * they can run at the same time, one VOCR arena per worker. */
+typedef struct BodyRun {
+    SafirVocrContext *ctx;
+    vocr_ctx *vc[SAFIR_OCR_MAX_WORKERS];
+    uint8_t order[SAFIR_MAX_LINES_PER_BOX]; /* longest line first */
+} BodyRun;
+
+static void run_body(void *user, int worker, int index) {
+    BodyRun *r = (BodyRun *)user;
+    SafirVocrContext *ctx = r->ctx;
+    LineJob *j = &ctx->batch->job[r->order[index]];
+    const vocr_model *bm = body_model(ctx);
+    const unsigned K = bm->op[bm->n_ops - 1].k;
+    QueueView v = queue_view(ctx);
+    vocr_image im;
+    im.pixels = j->px + (size_t)j->L.y * j->w + j->L.x;
+    im.width = j->L.w;
+    im.height = j->L.h;
+    im.stride = j->w;
+    im.format = VOCR_GREY8 | (j->L.dark ? VOCR_INVERT : 0);
+    vocr_extra ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.cap_frames = j->frames;
+    ex.no_head = 1;
+    ex.head_q16 = v.q16 + (size_t)j->f0 * K;
+    ex.head_s16 = v.s16 + j->f0;
+    char text[8];
+    j->ok = vocr_run(r->vc[worker], &im, text, sizeof(text), &ex) == VOCR_OK && ex.frames == j->frames;
+    j->rw = ex.width;
+    if (!j->ok) { /* the head pass runs over the whole queue */
+        memset(ex.head_q16, 0, (size_t)j->frames * K * sizeof(int16_t));
+        for (unsigned f = 0; f < j->frames; ++f) ex.head_s16[f] = 0.0f;
+    }
+}
+
+static void batch_bodies(SafirVocrContext *ctx, vocr_ctx *vc) {
+    LineBatch *b = ctx->batch;
+    BodyRun r;
+    memset(&r, 0, sizeof(r));
+    r.ctx = ctx;
+    r.vc[0] = vc;
+    for (unsigned i = 0; i < b->n; ++i) {
+        unsigned k = i;
+        for (; k > 0 && b->job[r.order[k - 1]].frames < b->job[i].frames; --k) r.order[k] = r.order[k - 1];
+        r.order[k] = (uint8_t)i;
+    }
+    int workers = 1;
+    vocr_ctx more[SAFIR_OCR_MAX_WORKERS - 1];
+    const size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
+    if (s_runner) {
+        vocr_opts o;
+        real_engine_opts(&o);
+        const size_t need = vocr_arena_bytes(body_model(ctx), &o);
+        while (workers < s_runner_workers && workers < (int)b->n) {
+            void *arena = safir_alloc(POOL_OCR_SCRATCH, need);
+            if (!arena || vocr_init(&more[workers - 1], body_model(ctx), &o, arena, need) != VOCR_OK) break;
+            r.vc[workers] = &more[workers - 1];
+            ++workers;
+        }
+    }
+    const uint64_t t0 = clock_now();
+    if (workers > 1) {
+        s_runner(run_body, &r, (int)b->n, workers);
+    } else {
+        for (unsigned i = 0; i < b->n; ++i) run_body(&r, 0, (int)i);
+    }
+    s_times.body_us += (uint32_t)(clock_now() - t0);
+    if ((unsigned)workers > s_times.workers) s_times.workers = (unsigned)workers;
+    safir_pool_rewind(POOL_OCR_SCRATCH, mark);
+}
+
+static void batch_flush(SafirVocrContext *ctx, vocr_ctx *vc) {
     LineBatch *b = ctx->batch;
     if (!b || b->n == 0) return;
-    if (head_pass(ctx, b->used)) {
+    if (!front_ready(ctx)) {
+        b->n = b->used = 0;
+        return;
+    }
+    batch_bodies(ctx, vc);
+    const uint64_t t0 = clock_now();
+    unsigned line[SAFIR_MAX_LINES_PER_BOX + 1];
+    for (unsigned i = 0; i < b->n; ++i) line[i] = b->job[i].f0;
+    line[b->n] = b->used;
+    const bool head_ok = head_pass(ctx, b->used, line);
+    s_times.head_us += (uint32_t)(clock_now() - t0);
+    s_times.lines += b->n;
+    s_times.frames += b->used;
+    s_times.batches++;
+    if (head_ok) {
         QueueView v = queue_view(ctx);
         for (unsigned i = 0; i < b->n; ++i) {
             const LineJob *j = &b->job[i];
+            if (!j->ok) continue;
             char text[SAFIR_MAX_CHARS_PER_LINE * 4 + 8];
             vocr_extra dx;
             memset(&dx, 0, sizeof(dx));
@@ -1525,32 +1942,29 @@ static void batch_flush(SafirVocrContext *ctx) {
     b->used = 0;
 }
 
-/* Runs the body of one line into the batch; the head and the rest wait for batch_flush. A line is read
- * exactly when the sequential order would read it: when fewer than the maximum lines were kept before it. */
+/* Puts one line into the batch; the network runs in batch_flush. A line is read exactly when the
+ * sequential order would read it: when fewer than the maximum lines were kept before it. */
 static void batch_add(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_crop, uint16_t crop_w,
                       uint16_t crop_h, const VocrLine *L, SafirRect screen_region, bool text_filter, float min_conf) {
     LineBatch *b = ctx->batch;
-    if (b->out->line_count + b->n >= SAFIR_MAX_LINES_PER_BOX) batch_flush(ctx);
+    if (b->out->line_count + b->n >= SAFIR_MAX_LINES_PER_BOX) batch_flush(ctx, vc);
     if (b->out->line_count >= SAFIR_MAX_LINES_PER_BOX) return;
-    const unsigned bound = vocr_resized_width(&ctx->vm, L->w, L->h) / ctx->vm.stride + 2u;
-    if (b->used + bound > ctx->queue_frames) batch_flush(ctx);
-    const unsigned K = ctx->vm.op[ctx->vm.n_ops - 1].k;
-    QueueView v = queue_view(ctx);
     vocr_image im;
     im.pixels = gray_crop + (size_t)L->y * crop_w + L->x;
     im.width = L->w;
     im.height = L->h;
     im.stride = crop_w;
     im.format = VOCR_GREY8 | (L->dark ? VOCR_INVERT : 0);
-    vocr_extra ex;
-    memset(&ex, 0, sizeof(ex));
-    ex.cap_frames = ctx->queue_frames - b->used;
-    ex.no_head = 1;
-    ex.head_q16 = v.q16 + (size_t)b->used * K;
-    ex.head_s16 = v.s16 + b->used;
-    char text[8];
-    if (vocr_run(vc, &im, text, sizeof(text), &ex) != VOCR_OK) return;
+    unsigned padded = 0; /* what vocr_run will report as frames x stride */
+    if (vocr_preprocess(&ctx->vm, &im, NULL, 0, NULL, &padded) != VOCR_OK) return;
+    const unsigned frames = padded / ctx->vm.stride;
+    if (frames == 0 || frames > ctx->queue_frames) return;
+    if (b->used + frames > ctx->queue_frames) {
+        batch_flush(ctx, vc);
+        if (b->out->line_count >= SAFIR_MAX_LINES_PER_BOX) return;
+    }
     LineJob *j = &b->job[b->n++];
+    memset(j, 0, sizeof(*j));
     j->L = *L;
     j->px = gray_crop;
     j->w = crop_w;
@@ -1559,9 +1973,8 @@ static void batch_add(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_c
     j->min_conf = min_conf;
     j->text_filter = text_filter;
     j->f0 = b->used;
-    j->frames = ex.frames;
-    j->rw = ex.width;
-    b->used += ex.frames;
+    j->frames = frames;
+    b->used += frames;
 }
 
 static void recognize_one_line(SafirVocrContext *ctx, vocr_ctx *vc, const uint8_t *gray_crop, uint16_t crop_w,
@@ -1592,14 +2005,18 @@ static void finish_line(const SafirVocrContext *ctx, const uint8_t *gray_crop, u
     SafirTextLine *tl = &out_result->lines[out_result->line_count];
     tl->char_count = 0;
     tl->dhash = out_result->dhash;
-    emit_char_boxes(ctx, tl, best, frames, rw, L, crop_w, crop_h, screen_region, conf);
+    memset(tl->glyph, 0, sizeof(tl->glyph));
+    int32_t centre16[SAFIR_MAX_CHARS_PER_LINE];
+    emit_char_boxes(ctx, tl, best, frames, rw, L, crop_w, crop_h, screen_region, conf, centre16);
     /* Two layouts: a fixed-pitch cell grid (most VN text) and the CTC boxes snapped to the ink
      * gaps. The grid is kept unless it drifts from the snapped boxes by over a quarter cell
      * (a proportional font: the grid ends up a character off by the line's end). Static:
      * under the engine lock, like the rest of the scan scratch. */
     static SafirRect ctc_boxes[SAFIR_MAX_CHARS_PER_LINE], grid_boxes[SAFIR_MAX_CHARS_PER_LINE];
     for (uint16_t i = 0; i < tl->char_count; ++i) ctc_boxes[i] = tl->chars[i].screen_box;
-    if (cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region)) {
+    if (fit_char_boxes(tl, centre16, gray_crop, crop_w, L, crop_h, screen_region)) {
+        /* every glyph has its own box */
+    } else if (s_times.unfitted++, cell_layout_boxes(tl, gray_crop, crop_w, L, crop_h, screen_region)) {
         for (uint16_t i = 0; i < tl->char_count; ++i) {
             grid_boxes[i] = tl->chars[i].screen_box;
             tl->chars[i].screen_box = ctc_boxes[i];
@@ -1654,7 +2071,7 @@ static bool real_recognize(SafirVocrContext *ctx, const uint8_t *gray_crop, uint
     /* 2. Network arena, valid for this call only. */
     vocr_opts o;
     real_engine_opts(&o);
-    size_t need = vocr_arena_bytes(&ctx->vm, &o);
+    size_t need = vocr_arena_bytes(body_model(ctx), &o);
     void *arena = safir_alloc(POOL_OCR_SCRATCH, need);
     if (!arena) {
         OCR_ERR("POOL_OCR_SCRATCH OOM: VOCR arena needs %zu B, free %zu B", need,
@@ -1662,7 +2079,7 @@ static bool real_recognize(SafirVocrContext *ctx, const uint8_t *gray_crop, uint
         return false;
     }
     vocr_ctx vc;
-    rc = vocr_init(&vc, &ctx->vm, &o, arena, need);
+    rc = vocr_init(&vc, body_model(ctx), &o, arena, need);
     if (rc != VOCR_OK) {
         safir_pool_rewind(POOL_OCR_SCRATCH, mark);
         OCR_ERR("vocr_init: %s", vocr_strerror(rc));
@@ -1690,7 +2107,7 @@ static bool real_recognize(SafirVocrContext *ctx, const uint8_t *gray_crop, uint
                            kMinLineConfidence);
     }
     if (ctx->batch) {
-        batch_flush(ctx);
+        batch_flush(ctx, &vc);
         ctx->batch = NULL;
     }
 
@@ -1832,20 +2249,37 @@ static void crop_from_full(const uint8_t *full, SafirRect region, const SafirJpe
         }
 }
 
-/* Decodes the targets from the JPEG, or cuts them from the full-resolution region. */
-static int crop_targets(const uint8_t *jpeg, size_t jpeg_size, const uint8_t *full, SafirRect region,
-                        const SafirJpegTarget *t, size_t count) {
-    if (!full) return safir_jpeg_crop_multi(jpeg, jpeg_size, t, count);
-    for (size_t i = 0; i < count; ++i) crop_from_full(full, region, &t[i]);
+/* Where a scan's pixels come from: a JPEG, that JPEG's region already decoded (full), or a frame. */
+typedef struct ScanSource {
+    const uint8_t *jpeg;
+    size_t jpeg_size;
+    const uint8_t *full;
+    SafirCropFn crop;
+    void *user;
+} ScanSource;
+
+static int crop_targets(const ScanSource *src, SafirRect region, const SafirJpegTarget *t, size_t count) {
+    if (src->crop) return src->crop(src->user, t, count);
+    if (!src->full) return safir_jpeg_crop_multi(src->jpeg, src->jpeg_size, t, count);
+    for (size_t i = 0; i < count; ++i) crop_from_full(src->full, region, &t[i]);
     return 0;
 }
 
-static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
-                        bool half_ready, const uint8_t *full, SafirScanPlan *plan);
+static int scan_prepare(const ScanSource *src, SafirRect region, uint8_t *buf, size_t buf_cap, bool half_ready,
+                        SafirScanPlan *plan);
 
 int safir_scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
                        bool half_ready, SafirScanPlan *plan) {
-    return scan_prepare(jpeg, jpeg_size, region, buf, buf_cap, half_ready, NULL, plan);
+    if (!jpeg) return -1;
+    const ScanSource src = { jpeg, jpeg_size, NULL, NULL, NULL };
+    return scan_prepare(&src, region, buf, buf_cap, half_ready, plan);
+}
+
+int safir_scan_prepare_frame(SafirCropFn crop, void *user, SafirRect region, uint8_t *buf, size_t buf_cap,
+                             bool half_ready, SafirScanPlan *plan) {
+    if (!crop) return -1;
+    const ScanSource src = { NULL, 0, NULL, crop, user };
+    return scan_prepare(&src, region, buf, buf_cap, half_ready, plan);
 }
 
 int safir_scan_prepare_full(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
@@ -1858,25 +2292,31 @@ int safir_scan_prepare_full(const uint8_t *jpeg, size_t jpeg_size, SafirRect reg
     if (rc != 0) return rc;
     const SafirJpegTarget half = { region, 2, buf };
     crop_from_full(full, region, &half);
-    return scan_prepare(jpeg, jpeg_size, region, buf, buf_cap, true, full, plan);
+    const ScanSource src = { jpeg, jpeg_size, full, NULL, NULL };
+    return scan_prepare(&src, region, buf, buf_cap, true, plan);
 }
 
-static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region, uint8_t *buf, size_t buf_cap,
-                        bool half_ready, const uint8_t *full, SafirScanPlan *plan) {
-    if (!jpeg || !buf || !plan || region.w < 8 || region.h < 8) return -1;
+static int scan_prepare(const ScanSource *src, SafirRect region, uint8_t *buf, size_t buf_cap, bool half_ready,
+                        SafirScanPlan *plan) {
+    if (!buf || !plan || region.w < 8 || region.h < 8) return -1;
     memset(plan, 0, sizeof(*plan));
+    s_times.prep_find_us = s_times.prep_decode_us = 0;
+    uint64_t t0 = clock_now();
     const uint16_t hw = (uint16_t)((region.w + 1) / 2), hh = (uint16_t)((region.h + 1) / 2);
     if ((size_t)hw * hh > buf_cap) return -2;
 
     /* Pass 1: half-resolution frame, lines only. */
     if (!half_ready) {
-        int rc = safir_jpeg_crop_gray(jpeg, jpeg_size, region, buf, NULL, NULL);
+        const SafirJpegTarget half = { region, 2, buf };
+        int rc = src->crop ? src->crop(src->user, &half, 1)
+                           : safir_jpeg_crop_gray(src->jpeg, src->jpeg_size, region, buf, NULL, NULL);
         if (rc != 0) return rc;
     }
     const bool inverted = safir_crop_auto_invert(buf, hw, hh);
     VocrLinesImage li = { buf, hw, hh, hw, VOCR_LINES_GREY };
     VocrLineSet set;
     int rc = find_lines(&li, VOCR_TEXTSPOT6_SCALE1, &set); /* half resolution */
+    s_times.prep_find_us = (uint32_t)(clock_now() - t0);
     if (rc != VOCR_LINES_OK) return -4;
     plan->pass1_lines = (uint8_t)set.count;
     if (s_scan_debug) {
@@ -1937,7 +2377,7 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
             nrt++;
         }
         bool replaced[VOCR_LINES_MAX] = { false };
-        if (nrt > 0 && crop_targets(jpeg, jpeg_size, full, region, rt, nrt) == 0) {
+        if (nrt > 0 && crop_targets(src, region, rt, nrt) == 0) {
             for (unsigned a = 0; a < nrt; ++a) {
                 const SafirRect R = rt[a].rect;
                 uint8_t *px = rt[a].out;
@@ -2024,7 +2464,9 @@ static int scan_prepare(const uint8_t *jpeg, size_t jpeg_size, SafirRect region,
         off += align16((uint32_t)block_bytes(b));
     }
     if (plan->count == 0) return 0;
-    rc = crop_targets(jpeg, jpeg_size, full, region, t, plan->count);
+    t0 = clock_now();
+    rc = crop_targets(src, region, t, plan->count);
+    s_times.prep_decode_us = (uint32_t)(clock_now() - t0);
     if (rc != 0) {
         plan->count = 0;
         return rc;
@@ -2286,6 +2728,8 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
     if (!backend || !backend->userdata || !buf || !plan || !out) return false;
     SafirVocrContext *ctx = (SafirVocrContext *)backend->userdata;
     memset(out, 0, sizeof(*out));
+    s_times.find_us = s_times.body_us = s_times.head_us = 0;
+    s_times.lines = s_times.frames = s_times.batches = s_times.workers = s_times.unfitted = 0;
     if (!ctx->real) { OCR_ERR("two-pass scan needs the real model"); return false; }
     if (ctx->lent) { OCR_ERR("model memory is lent out (safir_ocr_vocr_restore_weights not called)"); return false; }
     if (plan->count == 0) {
@@ -2294,7 +2738,7 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
     }
     vocr_opts o;
     real_engine_opts(&o);
-    size_t need = vocr_arena_bytes(&ctx->vm, &o);
+    size_t need = vocr_arena_bytes(body_model(ctx), &o);
     size_t mark = safir_pool_used(POOL_OCR_SCRATCH);
     void *arena = safir_alloc(POOL_OCR_SCRATCH, need);
     if (!arena) {
@@ -2302,7 +2746,7 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
         return false;
     }
     vocr_ctx vc;
-    if (vocr_init(&vc, &ctx->vm, &o, arena, need) != VOCR_OK) {
+    if (vocr_init(&vc, body_model(ctx), &o, arena, need) != VOCR_OK) {
         safir_pool_rewind(POOL_OCR_SCRATCH, mark);
         OCR_ERR("vocr_init failed");
         return false;
@@ -2330,7 +2774,10 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
             VocrLinesImage li = { px, b->w, b->h, b->w, VOCR_LINES_GREY };
             VocrLineSet set;
             const unsigned sf = b->screen.w > b->w ? VOCR_TEXTSPOT6_SCALE1 : VOCR_TEXTSPOT6_SCALE2;
-            if (find_lines(&li, sf, &set) == VOCR_LINES_OK) {
+            const uint64_t t0 = clock_now();
+            const int frc = find_lines(&li, sf, &set);
+            s_times.find_us += (uint32_t)(clock_now() - t0);
+            if (frc == VOCR_LINES_OK) {
                 for (unsigned k = 0; k < set.count; ++k)
                     if (set.lines[k].w >= 4 && set.lines[k].h >= 4) cand[ncand++] = set.lines[k];
             }
@@ -2371,7 +2818,7 @@ bool safir_ocr_vocr_recognize_plan(SafirOcrBackend *backend, const uint8_t *buf,
         }
     }
     if (ctx->batch) {
-        batch_flush(ctx);
+        batch_flush(ctx, &vc);
         ctx->batch = NULL;
     }
     safir_pool_rewind(POOL_OCR_SCRATCH, mark);

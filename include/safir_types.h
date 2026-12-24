@@ -54,6 +54,10 @@ typedef struct SafirCharBox {
 
 typedef struct SafirTextLine {
     SafirCharBox chars[SAFIR_MAX_CHARS_PER_LINE];
+    /* Where the glyph itself begins and ends, pixels from its box's left and right side (0, 0 =
+     * the whole box). The box is the character's cell, which holds blank space beside a bracket or
+     * a full stop; a border drawn around a word follows the glyphs. */
+    int8_t glyph[SAFIR_MAX_CHARS_PER_LINE][2];
     uint16_t char_count;
     uint64_t dhash;
 } SafirTextLine;

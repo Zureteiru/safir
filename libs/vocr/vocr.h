@@ -142,7 +142,10 @@ typedef struct {             /* a parsed blob; points into it, so keep the blob 
     /* safir: split load (vocr_load_split): the head's arrays [hole_off, hole_off + hole_len) stay in the file;
      * the head op's q, scale and bias are NULL and these are their offsets in the file. hole_len 0: a full load. */
     uint32_t hole_off, hole_len;
-    uint32_t head_w_off, head_s_off, head_b_off;
+    /* the first op whose arrays stay in the file: the head, or an earlier one (vocr_load_cut); and each such op's
+     * offsets in the file: weights, scales (0: none), biases (0: none) */
+    unsigned cut;
+    uint32_t ext_w[VOCR_MAX_OPS], ext_s[VOCR_MAX_OPS], ext_b[VOCR_MAX_OPS];
 } vocr_model;
 
 /* vocr_opts.head_gate */
@@ -286,6 +289,25 @@ int vocr_load_split(vocr_model *m, const void *blob, size_t bytes, uint32_t hole
 int vocr_head_block(const vocr_model *m, const int16_t *qx, const float *sx, unsigned nf, const int8_t *q,
                     const float *scale, const float *bias, unsigned nb0, unsigned nblk, float *bestv, uint16_t *besti,
                     unsigned topk, float *topk_logit, uint16_t *topk_class);
+/* safir: a cut model. From the collapse layer on a line is one row, so all frames can go through one layer before the
+ * next one is needed: the layers from there on are read from the file one after the other, in chunks, and only the
+ * front of the network (546 KB of the 2.5 MB Large model) is in memory.
+ * vocr_cut_span: like vocr_head_span, for the arrays of the ops [*cut, n_ops). VOCR_E_MODE: the model has no such layer.
+ * vocr_load_cut: the blob without them, as vocr_load_split.
+ * vocr_cut_body: from a cut model, the model that ends before op `cut`; vocr_run with no_head over it gives that op's
+ * input, quantised as the op itself quantises it (cap_frames x its k).
+ * vocr_quant16: P frames of K floats, quantised as a W8I layer does.
+ * vocr_pw_frames: 8-row blocks [nb0, nb0 + nblk) of pointwise op i over nf quantised frames; y is nf x cout floats. A
+ * residual layer adds what y holds before the call.
+ * vocr_dw_frame: depthwise op i for one frame; win holds its kw input frames (zeros beyond the line). */
+int vocr_cut_span(const void *hdr, size_t n, unsigned *cut, uint32_t *off, uint32_t *len, uint32_t *total);
+int vocr_load_cut(vocr_model *m, const void *blob, size_t bytes, unsigned cut, uint32_t hole_off, uint32_t hole_len);
+int vocr_cut_body(const vocr_model *m, vocr_model *body);
+void vocr_quant16(const float *x, unsigned K, unsigned P, int16_t *qx, float *sx);
+int vocr_pw_frames(const vocr_model *m, unsigned i, const int16_t *qx, const float *sx, unsigned nf, const int8_t *q,
+                   const float *scale, const float *bias, unsigned nb0, unsigned nblk, float *y);
+int vocr_dw_frame(const vocr_model *m, unsigned i, const float *w, const float *bias, const float *win, float *out);
+
 /* Greedy CTC over the classes vocr_head_block found: text, and in ex (may be NULL) chars, conf_min, conf_mean. */
 int vocr_head_decode(const vocr_model *m, const uint16_t *besti, unsigned nf, const float *topk_logit, unsigned topk,
                      char *text, size_t text_cap, vocr_extra *ex);

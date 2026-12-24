@@ -46,6 +46,11 @@ static void trim_line(char *str) {
 }
 
 bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *out_rect) {
+    return safir_games_ini_load_kind(ini_path, title_id, out_rect, NULL);
+}
+
+bool safir_games_ini_load_kind(const char *ini_path, uint64_t title_id, SafirRect *out_rect, int *kind) {
+    if (kind) *kind = SAFIR_REGION_HAND;
     if (!ini_path || !out_rect) return false;
 
     FILE *f = fopen(ini_path, "r");
@@ -97,6 +102,9 @@ bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *ou
             } else if (strcmp(key, "dialogue_h") == 0) {
                 r.h = (uint16_t)atoi(val);
                 found_mask |= 8;
+            } else if (strcmp(key, "textbox") == 0 && kind) {
+                *kind = strcmp(val, "auto") == 0 ? SAFIR_REGION_AUTO : strcmp(val, "off") == 0 ? SAFIR_REGION_OFF
+                                                                                              : SAFIR_REGION_HAND;
             }
         }
     }
@@ -111,17 +119,32 @@ bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *ou
 }
 
 /* Copies the file without title_id's section, then writes the new section (rect) or none. */
-static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null);
+static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null, int kind);
 
 bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rect) {
-    return rewrite_section(ini_path, title_id, &rect);
+    return rewrite_section(ini_path, title_id, &rect, SAFIR_REGION_HAND);
+}
+
+bool safir_games_ini_save_kind(const char *ini_path, uint64_t title_id, SafirRect rect, int kind) {
+    return rewrite_section(ini_path, title_id, &rect, kind);
 }
 
 bool safir_games_ini_remove(const char *ini_path, uint64_t title_id) {
-    return rewrite_section(ini_path, title_id, NULL);
+    return rewrite_section(ini_path, title_id, NULL, SAFIR_REGION_HAND);
 }
 
-static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null) {
+static void write_section(FILE *out, uint64_t title_id, SafirRect rect, int kind) {
+    fprintf(out, "[%016" PRIX64 "]\n", title_id);
+    if (kind == SAFIR_REGION_OFF) {
+        fprintf(out, "textbox=off\n");
+        return;
+    }
+    fprintf(out, "dialogue_x=%u\ndialogue_y=%u\ndialogue_w=%u\ndialogue_h=%u\n", (unsigned)rect.x, (unsigned)rect.y,
+            (unsigned)rect.w, (unsigned)rect.h);
+    if (kind == SAFIR_REGION_AUTO) fprintf(out, "textbox=auto\n");
+}
+
+static bool rewrite_section(const char *ini_path, uint64_t title_id, const SafirRect *rect_or_null, int kind) {
     if (!ini_path) return false;
     SafirRect rect = { 0, 0, 0, 0 };
     if (rect_or_null) rect = *rect_or_null;
@@ -161,11 +184,8 @@ static bool rewrite_section(const char *ini_path, uint64_t title_id, const Safir
                 if (strcmp(check, target_hdr) == 0 || strcmp(check, target_hdr_lower) == 0) {
                     /* Write the new section here (or drop it) */
                     if (rect_or_null) {
-                        fprintf(out, "[%016" PRIX64 "]\n", title_id);
-                        fprintf(out, "dialogue_x=%u\n", (unsigned)rect.x);
-                        fprintf(out, "dialogue_y=%u\n", (unsigned)rect.y);
-                        fprintf(out, "dialogue_w=%u\n", (unsigned)rect.w);
-                        fprintf(out, "dialogue_h=%u\n\n", (unsigned)rect.h);
+                        write_section(out, title_id, rect, kind);
+                        fputc('\n', out);
                     }
                     skipping_existing = true;
                     replaced = true;
@@ -182,11 +202,8 @@ static bool rewrite_section(const char *ini_path, uint64_t title_id, const Safir
 
     if (!replaced && rect_or_null) {
         /* Section was not present in the original file, append it */
-        fprintf(out, "\n[%016" PRIX64 "]\n", title_id);
-        fprintf(out, "dialogue_x=%u\n", (unsigned)rect.x);
-        fprintf(out, "dialogue_y=%u\n", (unsigned)rect.y);
-        fprintf(out, "dialogue_w=%u\n", (unsigned)rect.w);
-        fprintf(out, "dialogue_h=%u\n", (unsigned)rect.h);
+        fputc('\n', out);
+        write_section(out, title_id, rect, kind);
     }
 
     fclose(out);

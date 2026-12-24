@@ -19,18 +19,27 @@ extern "C" {
 #include "safir_ledger.h"
 #include "safir_crop.h"
 #include "games_ini.h"
+#include "safir_names.h"
 #include "safir_text.h"
 #include "safir_prescan.h"
 #include "safir_region_suggest.h"
 #include "safir_anki.h"
+#include "safir_jpeg_enc.h"
 #include "anki_net.h"
 #include "safir_hook.h"
+#include "safir_hook_find.h"
 #include "safir_hook_layout.h"
 #include "safir_pitch.h"
 #include "dict_update.h"
 #include "safir_version.h"
 #include "safir_js.h"
 #include "text_hook.h"
+#include "cpu_boost.h"
+#include "scan_threads.h"
+#include "screen_tap.h"
+#ifdef SAFIR_DEV
+#include "dev_cmd.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +48,7 @@ extern "C" {
 #include <cctype>
 #include <algorithm>
 #include <climits>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <string>
 #include <vector>
@@ -49,6 +59,7 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 static SafirDict s_switch_dict;
+static SafirNames s_names; /* names.bin: people and places, the characters of the running game */
 static const char *kGamesIniPath = "sdmc:/config/safir/games.ini";
 static u64 s_title_id = 0;      /* the running game, read again every time the overlay opens */
 static bool s_region_known = false;
@@ -105,6 +116,7 @@ struct ScanWord {
     unsigned line;
     uint16_t char_start, char_count;
     s32 x0, y0, x1, y1;    /* union of the word's character boxes, screen pixels (1280x720) */
+    bool name;             /* a person or place (safir_names_split) */
 };
 static std::vector<ScanWord> s_scan_words;
 /* The recognized lines (codepoints), for the context strip and for lookups on selection. */
@@ -152,13 +164,21 @@ static bool s_scan_mid = false;
 /* The last scan's whole screen at 1/8 scale (160x90 grey), for the textbox editor's map. */
 static uint8_t s_scan_thumb[160 * 90];
 static bool s_scan_thumb_ok = false;
-static bool s_region_saved = false; /* the running game has a games.ini textbox */
+static bool s_region_saved = false; /* the running game has a textbox, set by hand or learned */
+/* The automatic textbox (safir_region_suggest.h): learned from full-screen scans, and left for one
+ * when it does not show all the text. A box set by hand always comes first. */
+static bool s_auto_box = true;      /* config.ini auto_textbox, Settings */
+static bool s_region_auto = false;  /* the running game's textbox was learned */
+static bool s_region_off = false;   /* the user does not want one in this game */
+static SafirAutoBox s_autobox;
+static bool s_auto_rescan = false;  /* the last scan's box missed something: the whole screen now */
 
 /* Search order: both data folders, every accepted file name. */
 static const char *s_asset_dirs[] = { "sdmc:/switch/safir/", "sdmc:/safir/" };
 static const char *s_dict_names[] = { "dict.bin", "safir_dict.bin", "jmdict.bin" };
 static const char *s_ocr_names[]  = { "VOCR6.2_S_w8.vocr", "ocr.vocr", "ocr", "model.vocr" };
 /* The Normal model: about half the Small model's character errors, 1.19 MB instead of 0.82 MB. */
+static const char *const s_ocr_large_names[] = { "VOCR6.2_L_w8_2l.vocr" };
 static const char *s_ocr_normal_names[] = { "VOCR6.2_N_w8g2.vocr", "VOCR6.2_N_w8.vocr" };
 /* config.ini ocr_model: auto (Normal when the heap has room for it, else Small), small, normal. */
 enum { OCR_MODEL_AUTO = 0, OCR_MODEL_SMALL = 1, OCR_MODEL_NORMAL = 2, OCR_MODEL_LARGE = 3 };
@@ -180,6 +200,7 @@ static bool s_share_fb_cfg = false; /* as config.ini says (s_share_fb may fall b
 /* config.ini scan_on_open=0 (test only): opening takes no screenshot and does not lend the
  * framebuffers, to test whether Capture-button shots then contain the overlay. */
 static bool s_scan_on_open_cfg = true;
+static bool s_cpu_boost = true;     /* config.ini cpu_boost: 1,785 MHz while a scan computes */
 static bool s_instant = false;      /* instant scans (config.ini instant_scan, Settings) */
 static const size_t kJpegLendBytes = 512 * 1024; /* the caps:sc JPEG goes into the lent model memory */
 
@@ -206,9 +227,54 @@ static u32 s_scan_no = 0;
 static u32 s_hide_count = 0;
 static int s_overlay_visible = 0; /* 1 while shown (set in onShow, cleared in onHide on input/main thread) */
 static u32 s_hide_logged = 0;
+#ifdef SAFIR_DEV
+/* Private test builds (cmake -DSAFIR_DEV=ON): sdmc:/switch/safir/events.log, one file per load
+ * (the last load's becomes events.prev.log, also after kMaxEvents lines). Written under
+ * s_engine_mx or before the threads start; onHide() only counts. */
+static bool s_save_scans = false; /* config.ini save_scans=1: scan_1..4.jpg */
+static const unsigned kMaxEvents = 400;
+static const char *kEventsPath = "sdmc:/switch/safir/events.log";
+static const char *kEventsPrevPath = "sdmc:/switch/safir/events.prev.log";
+/* Held open for the length of a scan. Never left open after it: a FILE still open when sdmc is
+ * unmounted crashes exit(). */
+static FILE *s_event_file = nullptr;
+static bool s_event_hold = false;
+static void evlog_hold(bool hold) {
+    s_event_hold = hold;
+    if (!hold && s_event_file) {
+        fclose(s_event_file);
+        s_event_file = nullptr;
+    }
+}
+static void evlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void evlog(const char *fmt, ...) {
+    static u64 t0 = 0;
+    static unsigned lines = 0;
+    if (t0 == 0) t0 = armGetSystemTick();
+    if (lines == 0 || lines >= kMaxEvents) {
+        if (s_event_file) fclose(s_event_file);
+        s_event_file = nullptr;
+        remove(kEventsPrevPath);
+        rename(kEventsPath, kEventsPrevPath);
+        lines = 0;
+    }
+    FILE *f = s_event_file ? s_event_file : fopen(kEventsPath, lines ? "a" : "w");
+    if (!f) return;
+    fprintf(f, "%8llu ms  ", (unsigned long long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL));
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    if (s_event_hold) s_event_file = f;
+    else fclose(f);
+    lines++;
+}
+#else
 // No event sink in public builds. The compiler drops diagnostic calls.
 static inline void evlog(const char *, ...) {}
 static inline void evlog_hold(bool) {}
+#endif
 
 /* Reads only the 64-byte header. Returns entry count, or -1 with *why set. */
 static long probe_dict_header(const char *path, const char **why, uint16_t *flags = nullptr) {
@@ -300,6 +366,7 @@ static void load_dictionary(void) {
     }
     s_dict_loaded = true;
     safir_dict_set_page_cache(&s_switch_dict, s_page_cache, s_page_cache ? kPageCacheBytes : 0);
+    if (!s_names.f && safir_names_open(&s_names, "sdmc:/switch/safir/names.bin")) evlog("names: %u games", (unsigned)s_names.games);
 
     const char *extra = valid > 1 ? ", other dict files ignored" : "";
     if (best_entries < 1000) {
@@ -410,6 +477,11 @@ static size_t s_free_at_start = 0; /* largest free block before the framebuffers
  * libtesla's and our own small allocations, plus ~150 KB of margin: with 416 KB a 768 px popup
  * left only 16 KB free at a scan's peak on the console (2026-12-07; 576 KB: 640 px, 224 KB). */
 static const size_t kPopupReserve = 576 * 1024;
+/* With the direct read open that transfer memory is taken already, and its own block comes out of
+ * the margin (console 2026-12-24: 400 KB were free at a scan's peak before it). */
+static const size_t kPopupReserveTap = kPopupReserve - 256 * 1024 - SCREEN_TAP_BYTES;
+static size_t s_pre_bytes = 0; /* the background thread's stack and state, when they are taken before the popup */
+static void *s_tap_mem = nullptr; /* heap, for the overlay's life; NULL: no direct read */
 
 static void choose_popup_size(void) {
     /* At the peak of a scan the heap holds the framebuffers, the 742 KB capture block and
@@ -424,7 +496,8 @@ static void choose_popup_size(void) {
         ph = 384;
     } else {
         for (const auto &sz : sizes) {
-            if (framebuffer_cost(sz[0], sz[1]) + kCaptureBlockBytes + kPopupReserve <= s_free_at_start) {
+            if (framebuffer_cost(sz[0], sz[1]) + kCaptureBlockBytes + (s_tap_mem ? kPopupReserveTap - s_pre_bytes : kPopupReserve) <=
+                s_free_at_start) {
                 pw = sz[0];
                 ph = sz[1];
                 break;
@@ -470,7 +543,15 @@ static void choose_shared_model(void) {
     if (need_s && need_s < kJpegLendBytes) need_s = kJpegLendBytes;
     const char *path = nullptr, *label = "none";
     size_t need = 0;
-    if (need_n && (s_ocr_model_pref == OCR_MODEL_NORMAL || need_n <= fb)) {
+    char lpath[96];
+    size_t lbytes = 0;
+    if (s_ocr_model_pref == OCR_MODEL_LARGE &&
+        find_model_file(s_ocr_large_names, ARRAY_LEN(s_ocr_large_names), lpath, sizeof(lpath), &lbytes)) {
+        need = safir_ocr_vocr_cut_bytes(lpath); /* its last layers are streamed from the SD card */
+        if (need && need <= fb) { path = lpath; label = "Large"; }
+    }
+    if (path) {
+    } else if (need_n && (s_ocr_model_pref == OCR_MODEL_NORMAL || need_n <= fb)) {
         path = npath; label = "Normal"; need = need_n;
     } else if (need_s && need_s <= fb) {
         path = spath; label = "Small"; need = need_s;
@@ -497,11 +578,11 @@ static void choose_shared_model(void) {
  * popup then shrinks to what is left). */
 static void choose_ocr_model(size_t later_blocks) {
     // Large requires its own block. Keep room for capture, later allocations and the chosen popup.
+    // Without that room the popup's memory holds it during scans (below, choose_shared_model).
     if (s_ocr_model_pref == OCR_MODEL_LARGE && !s_share_fb && !s_instant) {
-        static const char *names[] = { "VOCR6.2_L_w8_2l.vocr" };
         char path[96];
         size_t bytes = 0;
-        if (find_model_file(names, ARRAY_LEN(names), path, sizeof(path), &bytes) && bytes == 2475680) {
+        if (find_model_file(s_ocr_large_names, ARRAY_LEN(s_ocr_large_names), path, sizeof(path), &bytes) && bytes == 2475680) {
             const size_t weights = safir_ocr_vocr_weights_bytes(path);
             const size_t cap = (weights + kOcrContextBytes + 15) & ~(size_t)15;
             const size_t room = later_blocks + kCaptureBlockBytes + kPopupReserve +
@@ -547,18 +628,21 @@ static void choose_ocr_model(size_t later_blocks) {
     /* auto: Normal in its own block when a scan still fits beside it with the smallest popup
      * (512x256), plus 128 KB (console 2026-12-06: 1216 KB free at start with Normal and the
      * hooks, and every scan after the first found no capture block). */
-    const size_t after = later_blocks + framebuffer_cost(512, 256) + kCaptureBlockBytes + (416 + 128) * 1024;
+    const size_t nv_taken = s_tap_mem ? 256 * 1024 : 0; /* part of these reserves, and allocated already */
+    const size_t after = later_blocks + framebuffer_cost(512, 256) + kCaptureBlockBytes + (416 + 128) * 1024 - nv_taken;
     /* Else Normal shared: no model block, the model goes into a popup of at least 576x384
      * (884 KB of framebuffers) during scans. The model is re-read after every scan either way,
-     * so this costs no time; it rules out instant scans. */
-    const size_t shared_after = later_blocks + framebuffer_cost(576, 384) + kCaptureBlockBytes + 416 * 1024;
+     * so this costs no time. Instant scans then need direct reads: while Safir is hidden there is no
+     * other memory for a screenshot. */
+    const size_t shared_after = later_blocks + framebuffer_cost(576, 384) + kCaptureBlockBytes + 416 * 1024 - nv_taken -
+                                (s_tap_mem ? SCREEN_TAP_BYTES : 0);
     const char *why = "";
     struct Cand { const char *path; size_t bytes; const char *label; } cands[2];
     int nc = 0;
     if (have_n) {
         if (s_ocr_model_pref == OCR_MODEL_NORMAL || nbytes + kOcrContextBytes + after <= free0) {
             cands[nc++] = { npath, nbytes, "Normal" };
-        } else if (!s_instant && kOcrContextBytes + shared_after <= free0) {
+        } else if ((!s_instant || s_tap_mem) && kOcrContextBytes + shared_after <= free0) {
             void *mem = aligned_alloc(16, kOcrContextBytes);
             if (mem && safir_pool_attach(POOL_OCR_WEIGHTS, mem, kOcrContextBytes)) {
                 s_share_fb = true; /* choose_shared_model picks Normal (or Small) once the popup is known */
@@ -595,13 +679,25 @@ static void choose_ocr_model(size_t later_blocks) {
              free0 / 1024);
 }
 
+#ifdef SAFIR_DEV
+static size_t s_low_free = 0; /* lowest "largest free block" seen while a scan held its memory */
+static void note_heap_low(const char *when) {
+    const size_t f = largest_free_block();
+    if (s_low_free != 0 && f >= s_low_free) return;
+    s_low_free = f;
+    evlog("heap: %zu KB free (%s)", f / 1024, when);
+}
+#else
+static inline void note_heap_low(const char *) {}
+#endif
+
 /* Instant scans (config.ini instant_scan=1, Settings "Instant scan"): a background thread
  * polls the screen while the overlay is hidden and runs the scan when new text has settled
  * (include/safir_prescan.h). It has no screenshot buffer of its own (the 4 MB heap has no
  * room for one): while Safir is hidden nothing reads the OCR model, so each poll captures into
  * the model's memory (safir_ocr_vocr_lend_weights), and the model is re-read from the SD card
  * only when new text is scanned. Off by default. */
-static const size_t kPrescanStackBytes = 0x10000;
+static const size_t kPrescanStackBytes = 0xC000;
 static Mutex s_engine_mx;                        /* scan state: UI thread vs. the prescan thread */
 static volatile bool s_pre_fg = true;            /* overlay shown (it starts shown): the thread stands down */
 static volatile bool s_pre_quit = false;
@@ -621,6 +717,32 @@ static u64 s_pre_title = 0;
 static u32 s_pre_polls = 0, s_pre_fails = 0;
 
 static u64 now_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; }
+
+/* Direct read (config.ini direct_read=0 turns it off): the picture comes from the buffer that is
+ * on the display (switch/screen_tap.h) and not from a system screenshot. Safir's own popup is not
+ * in it, so nothing has to be hidden first. Anything it cannot read falls back to a screenshot. */
+static bool s_direct_read = true;
+static SafirAnkiSettings s_anki;
+#define ANKI_CARDS "sdmc:/switch/safir/anki"
+/* The screenshot of scan s_scan_picture, for a Lapis card when the frame cannot be read directly. */
+#define ANKI_SCAN_PICTURE ANKI_CARDS "/scan.jpg"
+static uint32_t s_scan_picture = 0;
+static bool s_hook_view = false; /* the scan words come from the hooked text */
+static bool s_hist = false;      /* the list of the game's last lines is open (L3) */
+static u32 s_hist_sel = 0;       /* the line marked in it, by its number (text_hook_history) */
+static bool s_hist_line = false; /* the words on the screen are an older line's, from that list */
+static bool s_hook_search = false; /* the user started a hook search: the pill shows its state */
+static std::vector<std::vector<uint32_t>> s_hook_seen; /* the texts of the last scan it got a line from */
+static bool s_tap_skip = false;                  /* the next scan takes a screenshot: the last direct read
+                                                  * failed, or showed no text */
+static bool tap_on(void) { return s_tap_mem && s_direct_read && !s_tap_skip; }
+static int tap_crop(void *, const SafirJpegTarget *t, size_t n) { return screen_tap_crop(t, n); }
+/* Can the picture on the display be read now? Looks for its buffer when it is a new one. */
+static bool tap_ready(void) {
+    if (!tap_on() || !screen_tap_begin(true)) return false;
+    screen_tap_end();
+    return true;
+}
 
 /* The capture block exists only between acquire and release, inside run_scan_now(). */
 static bool acquire_capture_buffers(void) {
@@ -658,9 +780,28 @@ static void set_pill(const char *fmt, ...) {
  * one contiguous free region: glyph bitmaps, word list, lines. */
 static void release_scan_state(void);
 
-/* Recognized lines -> s_scan_lines, line boxes and dictionary words.
+/* Lines of s_ocr_res whose words are not looked up yet: [s_pend_line, s_pend_end). The lookup is
+ * SD card time (about 1.5 ms per dictionary page), so a full page of text took longer than its
+ * OCR. The first line with a word is looked up in the scan, and the popup opens; the others
+ * follow one per frame (look_up_pending). */
+static unsigned s_pend_line = 0, s_pend_end = 0;
+
+static void look_up_line(const SafirTextLine *tl, unsigned l);
+
+/* Looks up lines until a word is added (all = every line). */
+static void look_up_pending(bool all) {
+    const size_t had = s_scan_words.size();
+    while (s_pend_line < s_pend_end && (all || s_scan_words.size() == had)) {
+        look_up_line(&s_ocr_res.lines[s_pend_line], s_pend_line);
+        ++s_pend_line;
+    }
+    if (s_scan_words.size() >= kMaxScanWords) s_pend_line = s_pend_end;
+}
+
+/* Recognized lines (s_ocr_res) -> s_scan_lines, line boxes and the first dictionary words.
  * Returns the number of characters. */
-static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nlines) {
+static unsigned collect_scan_words(unsigned nlines) {
+    const SafirOcrResult &ocr_res = s_ocr_res;
     unsigned total_chars = 0;
     s_scan_lines.clear();
     for (unsigned l = 0; l < nlines; ++l) {
@@ -686,16 +827,31 @@ static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nline
             if (tl->char_count == 0) lb[0] = lb[1] = lb[2] = lb[3] = 0;
             memcpy(s_line_box[s_line_box_n++], lb, sizeof(lb));
         }
-        if (!s_dict_loaded) continue;
+    }
+    s_pend_line = 0;
+    s_pend_end = s_dict_loaded ? nlines : 0;
+    look_up_pending(false);
+    return total_chars;
+}
+
+static void look_up_line(const SafirTextLine *tl, unsigned l) {
+    {
         /* Frequency-cost word split of the whole line (safir_dict_segment_line): kana grammar
          * splits into its common words (な|の|か) instead of a rare long reading match (七日).
          * Characters no word covers (punctuation, names, OCR noise) are skipped. Index only:
          * the entry itself is read when a word is selected (load_entries). */
         static uint16_t seg_start[SAFIR_MAX_CHARS_PER_LINE], seg_len[SAFIR_MAX_CHARS_PER_LINE];
-        const size_t nseg = safir_dict_segment_line(&s_switch_dict, tl, seg_start, seg_len, SAFIR_MAX_CHARS_PER_LINE);
+        size_t nseg = safir_dict_segment_line(&s_switch_dict, tl, seg_start, seg_len, SAFIR_MAX_CHARS_PER_LINE);
+        static SafirSpan span[SAFIR_MAX_CHARS_PER_LINE];
+        for (size_t s = 0; s < nseg; ++s) span[s] = { seg_start[s], seg_len[s], false };
+        if (l < s_scan_lines.size()) { /* the names, which the dictionary cuts into single characters */
+            safir_names_title(&s_names, s_title_id);
+            nseg = safir_names_split(&s_names, s_scan_lines[l].data(), std::min<size_t>(tl->char_count, SAFIR_MAX_CHARS_PER_LINE),
+                                     span, nseg, SAFIR_MAX_CHARS_PER_LINE);
+        }
         for (size_t s = 0; s < nseg && s_scan_words.size() < kMaxScanWords; ++s) {
-            const uint16_t i = seg_start[s];
-            uint16_t m = seg_len[s];
+            const uint16_t i = span[s].start;
+            uint16_t m = span[s].len;
             if (i >= tl->char_count || m == 0) continue;
             if (m > tl->char_count - i) m = (uint16_t)(tl->char_count - i);
             SafirTextLine piece;
@@ -704,19 +860,17 @@ static unsigned collect_scan_words(const SafirOcrResult &ocr_res, unsigned nline
             piece.char_count = m;
             char surface[SAFIR_MAX_CHARS_PER_LINE * 4 + 1];
             safir_text_line_to_utf8(&piece, surface, sizeof(surface));
-            ScanWord w{ surface, l, i, m, INT32_MAX, INT32_MAX, 0, 0 };
+            ScanWord w{ surface, l, i, m, INT32_MAX, INT32_MAX, 0, 0, span[s].name };
             for (uint16_t k = 0; k < m; ++k) {
                 const SafirRect &b = tl->chars[i + k].screen_box;
-                w.x0 = std::min<s32>(w.x0, b.x);
+                w.x0 = std::min<s32>(w.x0, b.x + tl->glyph[i + k][0]); /* the glyphs, not their cells */
                 w.y0 = std::min<s32>(w.y0, b.y);
-                w.x1 = std::max<s32>(w.x1, b.x + b.w);
+                w.x1 = std::max<s32>(w.x1, b.x + b.w + tl->glyph[i + k][1]);
                 w.y1 = std::max<s32>(w.y1, b.y + b.h);
             }
             s_scan_words.push_back(std::move(w));
         }
     }
-
-    return total_chars;
 }
 
 /* Status pill for a scan that found text. */
@@ -726,7 +880,8 @@ static void set_result_pill(unsigned nlines, const char *prefix, const char *tim
         copy_utf8_trunc(s_detail, sizeof(s_detail), s_dict_status);
         return;
     }
-    set_pill("%s%u lines · %zu words · %s", prefix, nlines, s_scan_words.size(), timing);
+    if (s_pend_line < s_pend_end) set_pill("%s%u lines · %s", prefix, nlines, timing); /* words still coming */
+    else set_pill("%s%u lines · %zu words · %s", prefix, nlines, s_scan_words.size(), timing);
     if (s_scan_words.empty()) {
         copy_utf8_trunc(s_detail, sizeof(s_detail), "Text found, but no dictionary words in it.");
     }
@@ -736,25 +891,43 @@ static void set_result_pill(unsigned nlines, const char *prefix, const char *tim
 static void start_scan_after(int frames);
 static void start_scan(void);
 
+/* Between scan_capture() and scan_process() (possibly one frame apart). */
+struct ScanCtx {
+    SafirRect rect;
+    uint16_t crop_w, crop_h;
+    size_t num_pixels;
+    u64 scan_t0;
+    uint8_t *crop_gray;
+    void *jpeg_buf;
+    size_t lent_bytes;
+    Result rc;
+    u32 capture_ms;
+    bool tap; /* crop_gray holds the half-resolution picture, read directly */
+};
+static ScanCtx s_sc;
+
 static bool run_scan_now_body(bool split);
 static void run_scan_finish(void);
 static void hook_calibrate(void);
+static void hook_search_line(void);
+static void history_from_scan(void);
+static void autobox_after_scan(SafirRect scanned, const SafirOcrResult *res);
 
 /* Runs on the UI thread after the layer has been transparent for a few frames. With
  * share_popup_memory=1 the popup's framebuffers are the model memory for the scan's length.
  * Returns true when the scan stopped after the screenshot (s_scan_mid): the next update()
  * finishes it with run_scan_finish(), after one frame showing "Scanning...". */
-static bool run_scan_now(void) {
-    if (!s_share_fb) return run_scan_now_body(true);
+static bool s_fb_lent = false;
+static bool lend_popup_memory(void) {
     size_t fb_bytes = 0;
-    void *fb = tsl::gfx::Renderer::lendFramebuffers(&fb_bytes);
-    if (!fb) {
-        set_pill("Could not borrow the popup memory for the scan");
-        snprintf(s_detail, sizeof(s_detail), "Set share_popup_memory=0 in sdmc:/config/safir/config.ini.");
-        return false;
-    }
+    void *fb = s_fb_lent ? nullptr : tsl::gfx::Renderer::lendFramebuffers(&fb_bytes);
+    if (!fb) return s_fb_lent;
     safir_ocr_vocr_set_model_memory(fb, fb_bytes);
-    run_scan_now_body(false);
+    s_fb_lent = true;
+    return true;
+}
+static void return_popup_memory(void) {
+    if (!s_fb_lent) return;
     /* The drawing about to reuse this memory must not be read as a model: mark it lent; the
      * next scan re-reads the model from the SD card, as after every screenshot. */
     if (s_switch_ocr && s_ocr_loaded) {
@@ -762,6 +935,22 @@ static bool run_scan_now(void) {
         (void)safir_ocr_vocr_lend_weights(s_switch_ocr, &dummy);
     }
     tsl::gfx::Renderer::returnFramebuffers();
+    s_fb_lent = false;
+}
+static void no_popup_memory(void) {
+    set_pill("Could not borrow the popup memory for the scan");
+    snprintf(s_detail, sizeof(s_detail), "Set share_popup_memory=0 in sdmc:/config/safir/config.ini.");
+}
+static bool run_scan_now(void) {
+    if (!s_share_fb) return run_scan_now_body(true);
+    /* A direct read needs the model, and so the popup's memory, only once the lines are found:
+     * scan_process() borrows it then. The first scan also loads the line finder: borrow now. */
+    if (!(s_ocr_loaded && tap_ready()) && !lend_popup_memory()) {
+        no_popup_memory();
+        return false;
+    }
+    run_scan_now_body(false);
+    return_popup_memory();
     return false;
 }
 
@@ -802,11 +991,12 @@ static bool run_scan_now_body(bool split) {
         evlog_hold(false);
         return false;
     }
+    note_heap_low("scan, capture block held");
     if (!scan_capture()) {
         finish_scan_body();
         return false;
     }
-    if (split) {
+    if (split && !s_sc.tap) {
         s_scan_mid = true;
         set_pill("Scanning\u2026");
         return true;
@@ -820,19 +1010,19 @@ static u32 ms_since(u64 t0) {
     return (u32)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL);
 }
 
-/* Between scan_capture() and scan_process() (possibly one frame apart). */
-struct ScanCtx {
-    SafirRect rect;
-    uint16_t crop_w, crop_h;
-    size_t num_pixels;
-    u64 scan_t0;
-    uint8_t *crop_gray;
-    void *jpeg_buf;
-    size_t lent_bytes;
-    Result rc;
-    u32 capture_ms;
+/* The CPU clock is raised only inside a scope: while the overlay is hidden update() does not
+ * run, so a boost that waited for a later frame to end it could stay on. */
+struct BoostScope {
+    BoostScope() { raise(); }
+    ~BoostScope() { cpu_boost_restore(); } /* nothing to do when it was not raised */
+    /* Not for instant scans: they run while the player is in the game. */
+    static void raise() { if (s_cpu_boost && s_pre_fg) cpu_boost_raise(); }
 };
-static ScanCtx s_sc;
+
+#ifdef SAFIR_DEV
+static char s_replay[96] = "";     /* cmd "replay <file>": this scan's picture */
+static size_t s_replay_size = 0;   /* its bytes in the model's memory; 0: a normal scan */
+#endif
 
 /* The screenshot, into the model's memory. False: no screenshot was attempted (pill set). */
 static bool scan_capture(void) {
@@ -860,6 +1050,26 @@ static bool scan_capture(void) {
         return false;
     }
 
+    bool direct = tap_on();
+#ifdef SAFIR_DEV
+    if (s_replay[0]) direct = false;
+#endif
+    if (direct && screen_tap_begin(true)) {
+        const SafirJpegTarget half = { rect, 2, crop_gray };
+        const int trc = screen_tap_crop(&half, 1);
+        screen_tap_end();
+        if (trc == 0) {
+            s_sc = ScanCtx{ rect, crop_w, crop_h, num_pixels, scan_t0, crop_gray, nullptr, 0, 0, ms_since(scan_t0), true };
+            return true;
+        }
+        evlog("scan #%u: direct read failed (%d; %s): screenshot", (unsigned)s_scan_no, trc, screen_tap_status());
+    }
+    s_tap_skip = false;
+    if (s_share_fb && !lend_popup_memory()) {
+        no_popup_memory();
+        return false;
+    }
+
     /* The JPEG goes into the model's memory, which is re-read right after decoding. */
     size_t lent_bytes = 0;
     void *jpeg_buf = lend_model_memory(&lent_bytes);
@@ -870,17 +1080,87 @@ static bool scan_capture(void) {
     }
     safir_capture_set_jpeg_buffer(jpeg_buf, lent_bytes);
     safir_capture_set_decode(false); /* decoded below: once, when the textbox fits the spare memory */
-    Result rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
+    Result rc;
+    {
+        BoostScope boost;
+        rc = safir_capture_crop_grayscale(crop_gray, rect, 100000000ULL);
+    }
     safir_capture_set_decode(true);
     const u32 capture_ms = ms_since(scan_t0); /* screenshot (+ stale retake) */
-    s_sc = ScanCtx{ rect, crop_w, crop_h, num_pixels, scan_t0, crop_gray, jpeg_buf, lent_bytes, rc, capture_ms };
+#ifdef SAFIR_DEV
+    s_replay_size = 0;
+    if (s_replay[0]) {
+        const u64 t0 = armGetSystemTick();
+        FILE *f = fopen(s_replay, "rb");
+        if (f) {
+            s_replay_size = fread(jpeg_buf, 1, lent_bytes, f);
+            fclose(f);
+        }
+        evlog("scan #%u: replay %s (%zu B)", (unsigned)s_scan_no, s_replay, s_replay_size);
+        s_replay[0] = '\0';
+        if (s_replay_size) rc = 0;
+        scan_t0 += armGetSystemTick() - t0;
+    }
+#endif
+    s_sc = ScanCtx{ rect, crop_w, crop_h, num_pixels, scan_t0, crop_gray, jpeg_buf, lent_bytes, rc, capture_ms, false };
     return true;
 }
 
-static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work, size_t work_cap);
+static bool hook_try_grids(SafirCropFn crop, void *user, uint8_t *work, size_t work_cap);
+
+/* The screenshot as a SafirCropFn. */
+struct JpegPic {
+    const uint8_t *data;
+    size_t size;
+};
+static int jpeg_crop(void *user, const SafirJpegTarget *t, size_t n) {
+    const JpegPic *p = (const JpegPic *)user;
+    return safir_jpeg_crop_multi(p->data, p->size, t, n);
+}
+
+/* The textbox editor's map, from a full-screen half-resolution picture (no extra read). */
+static void thumb_from_half(const uint8_t *half) {
+    for (int y = 0; y < 90; ++y)
+        for (int x = 0; x < 160; ++x) {
+            unsigned sum = 0;
+            for (int dy = 0; dy < 4; ++dy) {
+                const uint8_t *row = half + (size_t)(y * 4 + dy) * 640 + x * 4;
+                sum += row[0] + row[1] + row[2] + row[3];
+            }
+            s_scan_thumb[y * 160 + x] = (uint8_t)(sum / 16);
+        }
+    s_scan_thumb_ok = true;
+}
+
+/* A direct read's second half: the lines are found and cut on this thread while a helper gets the
+ * model's memory and reads the model into it. */
+struct TapScan {
+    SafirRect rect;
+    uint8_t *buf;
+    size_t cap;
+    bool half_ready;
+    SafirScanPlan *plan;
+    int plan_rc;
+    bool planned, model_ok;
+    int model_taken;
+    u32 plan_ms, model_ms;
+};
+static void tap_scan_item(void *user, int worker, int) {
+    TapScan *t = (TapScan *)user;
+    const u64 t0 = armGetSystemTick();
+    if (worker == 0 && !t->planned) {
+        t->planned = true;
+        t->plan_rc = safir_scan_prepare_frame(tap_crop, nullptr, t->rect, t->buf, t->cap, t->half_ready, t->plan);
+        t->plan_ms = ms_since(t0);
+    } else if (__atomic_exchange_n(&t->model_taken, 1, __ATOMIC_ACQ_REL) == 0) {
+        t->model_ok = (!s_share_fb || lend_popup_memory()) && safir_ocr_vocr_restore_weights(s_switch_ocr);
+        t->model_ms = ms_since(t0);
+    }
+}
 
 /* Decode, OCR and dictionary for the screenshot scan_capture() took. */
 static void scan_process(void) {
+    BoostScope boost;
     const SafirRect rect = s_sc.rect;
     const uint16_t crop_w = s_sc.crop_w, crop_h = s_sc.crop_h;
     const size_t num_pixels = s_sc.num_pixels;
@@ -905,11 +1185,44 @@ static void scan_process(void) {
     bool have_fp = false;
     uint32_t pic_fp = 0;
     s_same_picture = false;
-    if (R_SUCCEEDED(rc) && safir_capture_last_jpeg(&jpeg, &jpeg_size)) {
+    const bool tap = s_sc.tap;
+    bool have_jpeg = !tap && R_SUCCEEDED(rc) && safir_capture_last_jpeg(&jpeg, &jpeg_size);
+#ifdef SAFIR_DEV
+    if (s_replay_size) {
+        jpeg = (const uint8_t *)jpeg_buf;
+        jpeg_size = s_replay_size;
+        have_jpeg = true;
+        s_prev_ocr_ok = false; /* time the whole scan, also of the same picture */
+        s_hook_check_now = false;
+    }
+#endif
+    if (tap) jpeg_size = num_pixels; /* what the fingerprint covers */
+    if (have_jpeg && !tap && safir_anki_is_lapis(&s_anki) && s_anki.host[0]) {
+        mkdir(ANKI_CARDS, 0777);
+        if (FILE *pf = fopen(ANKI_SCAN_PICTURE, "wb")) {
+            const bool ok = fwrite(jpeg, 1, jpeg_size, pf) == jpeg_size;
+            if (fclose(pf) == 0 && ok) s_scan_picture = s_scan_no;
+        }
+    }
+    if (have_jpeg || tap) {
         // In-memory duplicate detection only.
+        const uint8_t *pic = tap ? crop_gray : jpeg;
         uint32_t fp = 2166136261u; /* FNV-1a */
-        for (size_t i = 0; i < jpeg_size; ++i) fp = (fp ^ jpeg[i]) * 16777619u;
-        if (safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
+        for (size_t i = 0; i < jpeg_size; ++i) fp = (fp ^ pic[i]) * 16777619u;
+#ifdef SAFIR_DEV
+        if (s_save_scans && !tap) {
+            char path[64];
+            snprintf(path, sizeof(path), "sdmc:/switch/safir/scan_%u.jpg", (unsigned)((s_scan_no - 1) % 4 + 1));
+            FILE *jf = fopen(path, "wb");
+            if (jf) {
+                fwrite(jpeg, 1, jpeg_size, jf);
+                fclose(jf);
+            }
+        }
+        evlog("scan #%u: %s %zu B, fingerprint %08x%s", (unsigned)s_scan_no, tap ? "direct read" : "screenshot", jpeg_size,
+              (unsigned)fp, s_save_scans && !tap ? ", saved" : "");
+#endif
+        if (!tap && safir_capture_stale_note()[0]) evlog("scan #%u: screenshot %s", (unsigned)s_scan_no, safir_capture_stale_note());
         static uint32_t s_last_pic_fp = 0;
         static size_t s_last_pic_size = 0;
         s_same_picture = fp == s_last_pic_fp && jpeg_size == s_last_pic_size;
@@ -917,20 +1230,27 @@ static void scan_process(void) {
         s_last_pic_size = jpeg_size;
         have_fp = true;
         pic_fp = fp;
-        if (s_same_picture && s_scan_is_on_show)
+        if (s_same_picture && s_scan_is_on_show && !tap)
             evlog("scan #%u: same screenshot as the last scan, on open (layer at %u,%u)", (unsigned)s_scan_no,
                   (unsigned)tsl::cfg::LayerPosX, (unsigned)tsl::cfg::LayerPosY);
         /* Not on open: reopening sometimes returns the previous screenshot although the screen
-         * changed (album, menus; console 2026-11-25), and that one must not be served faster. */
-        reuse = !s_scan_is_on_show && s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
+         * changed (album, menus; console 2026-11-25), and that one must not be served faster. A
+         * direct read is always the picture of now. */
+        reuse = (tap || !s_scan_is_on_show) && s_prev_ocr_ok && fp == s_prev_ocr_fp && jpeg_size == s_prev_ocr_size && rect.x == s_prev_ocr_rect.x &&
                 rect.y == s_prev_ocr_rect.y && rect.w == s_prev_ocr_rect.w && rect.h == s_prev_ocr_rect.h;
         if (reuse) evlog("scan #%u: same screenshot as scan #%u: its OCR result is reused", (unsigned)s_scan_no,
                          s_prev_ocr_scan);
     }
-    if (R_SUCCEEDED(rc) && jpeg && s_hook_check_now) {
+    bool tap_held = tap && !reuse && screen_tap_begin(false);
+    bool half_ready = tap;
+    if (R_SUCCEEDED(rc) && (jpeg || tap_held) && s_hook_check_now) {
         s_hook_check_now = false;
-        /* Text hooks: the hooked text on a saved grid, when the screenshot shows it there. */
-        if (crop_gray == s_capture_block && hook_try_grids(jpeg, jpeg_size, crop_gray, kFrameCropBytes)) {
+        half_ready = false; /* the bands go over it */
+        /* Text hooks: the hooked text on a saved grid, when the picture shows it there. */
+        JpegPic pic = { jpeg, jpeg_size };
+        if (tap && rect.x == 0 && rect.y == 0 && crop_w == 640 && crop_h == 360) thumb_from_half(crop_gray);
+        if (hook_try_grids(tap ? tap_crop : jpeg_crop, &pic, crop_gray, kFrameCropBytes)) {
+            if (tap_held) screen_tap_end();
             safir_capture_set_jpeg_buffer(nullptr, 0);
             if (jpeg_buf && !s_share_fb && !safir_ocr_vocr_restore_weights(s_switch_ocr)) {
                 set_pill("OCR model could not be re-read");
@@ -959,21 +1279,10 @@ static void scan_process(void) {
         } else if (safir_jpeg_crop_gray(jpeg, jpeg_size, rect, crop_gray, nullptr, nullptr) != 0) {
             rc = MAKERESULT(0x1FF, 11); /* JPEG decode failed */
         }
-        /* The textbox editor's map, from the full-screen half-resolution frame just decoded (no
-         * extra decode: a JPEG pass costs ~80 ms). Scans of a saved textbox skip it. */
-        if (R_SUCCEEDED(rc) && !one_pass && rect.x == 0 && rect.y == 0 && rect.w == 1280 && rect.h == 720 &&
-            crop_w == 640 && crop_h == 360) {
-            for (int y = 0; y < 90; ++y)
-                for (int x = 0; x < 160; ++x) {
-                    unsigned sum = 0;
-                    for (int dy = 0; dy < 4; ++dy) {
-                        const uint8_t *row = crop_gray + (size_t)(y * 4 + dy) * 640 + x * 4;
-                        sum += row[0] + row[1] + row[2] + row[3];
-                    }
-                    s_scan_thumb[y * 160 + x] = (uint8_t)(sum / 16);
-                }
-            s_scan_thumb_ok = true;
-        }
+        /* A JPEG pass costs ~80 ms: the map comes from the picture just decoded. Scans of a saved
+         * textbox skip it. */
+        if (R_SUCCEEDED(rc) && !one_pass && rect.x == 0 && rect.y == 0 && crop_w == 640 && crop_h == 360)
+            thumb_from_half(crop_gray);
         if (R_SUCCEEDED(rc) && !one_pass) plan_rc = safir_scan_prepare(jpeg, jpeg_size, rect, crop_gray, cap, true, &plan);
         plan_ms = ms_since(plan_t0); /* decodes + line finding */
         /* A plan that failed part-way may have overwritten the half-resolution frame:
@@ -982,6 +1291,32 @@ static void scan_process(void) {
             safir_jpeg_crop_gray(jpeg, jpeg_size, rect, crop_gray, nullptr, nullptr) != 0)
             rc = MAKERESULT(0x1FF, 11);
     }
+    if (tap && !reuse) {
+        /* The model's memory is free: the model is read while the lines are found. */
+        TapScan ts = { rect, crop_gray, kFrameCropBytes, half_ready, &plan, -100, !tap_held, false, 0, 0, 0 };
+        if (tap_held) {
+            if (half_ready && rect.x == 0 && rect.y == 0 && crop_w == 640 && crop_h == 360) thumb_from_half(crop_gray);
+            scan_threads_run(tap_scan_item, &ts, 2, s_pre_fg ? 2 : 1);
+            tap_scan_item(&ts, 0, 0); /* what is still to do, when the helper took both turns */
+            tap_scan_item(&ts, 0, 0);
+            screen_tap_end();
+        }
+        plan_ms = ts.plan_ms;
+        s_reload_ms = ts.model_ms;
+        plan_rc = ts.plan_rc;
+        if (plan_rc != 0) { /* the picture changed under the read: once more, from a screenshot */
+            s_tap_skip = true;
+            s_capture_failures++;
+            evlog("scan #%u: direct read lost the picture (%d; %s)", (unsigned)s_scan_no, plan_rc, screen_tap_status());
+            set_pill("Scanning\u2026");
+            return;
+        }
+        if (!ts.model_ok) {
+            set_pill("OCR model could not be re-read");
+            snprintf(s_detail, sizeof(s_detail), "%s", safir_ocr_vocr_last_error());
+            return;
+        }
+    }
     safir_capture_set_jpeg_buffer(nullptr, 0);
     u64 reload_t0 = armGetSystemTick();
     if (jpeg_buf && !safir_ocr_vocr_restore_weights(s_switch_ocr)) {
@@ -989,7 +1324,7 @@ static void scan_process(void) {
         snprintf(s_detail, sizeof(s_detail), "%s", safir_ocr_vocr_last_error());
         return;
     }
-    s_reload_ms = (u32)(armTicksToNs(armGetSystemTick() - reload_t0) / 1000000ULL);
+    if (!tap) s_reload_ms = (u32)(armTicksToNs(armGetSystemTick() - reload_t0) / 1000000ULL);
     if (R_FAILED(rc)) {
         s_capture_failures++;
         evlog("scan #%u: capture failed (try %d) after %u ms: %s", (unsigned)s_scan_no, s_capture_failures,
@@ -1000,11 +1335,12 @@ static void scan_process(void) {
                  safir_capture_last_diag(), s_heap_note, s_res_note, s_region_status);
         return;
     }
-    evlog("scan #%u: capture %s after %d failed tries", (unsigned)s_scan_no, safir_capture_last_diag(), s_capture_failures);
+    if (!tap) evlog("scan #%u: capture %s after %d failed tries", (unsigned)s_scan_no, safir_capture_last_diag(), s_capture_failures);
     s_capture_failures = 0;
 
     SafirOcrResult &ocr_res = s_ocr_res; /* one 16 KB buffer in .bss */
     bool recognized = false;
+    BoostScope::raise();
     const u64 ocr_t0 = armGetSystemTick();
     if (reuse) {
         recognized = true; /* s_ocr_res still holds that scan's lines */
@@ -1027,28 +1363,42 @@ static void scan_process(void) {
         s_prev_ocr_scan = s_scan_no;
     }
     unsigned nlines = recognized ? ocr_res.line_count : 0;
+    BoostScope::raise();
     const u64 dict_t0 = armGetSystemTick();
     const uint32_t pages0 = safir_dict_page_reads(&s_switch_dict);
-    unsigned total_chars = collect_scan_words(ocr_res, nlines);
+    unsigned total_chars = collect_scan_words(nlines);
     const u32 dict_ms = ms_since(dict_t0);
     const uint32_t pages = safir_dict_page_reads(&s_switch_dict) - pages0;
     s_last_scan_ms = (u32)(armTicksToNs(armGetSystemTick() - scan_t0) / 1000000ULL);
     u32 caps_ms = 0, decode_ms = 0;
-    safir_capture_last_times(&caps_ms, &decode_ms);
+    if (!tap) safir_capture_last_times(&caps_ms, &decode_ms);
     evlog("scan #%u: times ms: capture %u (system screenshot %u, decode %u), %s %u, model reload %u, ocr %u, "
           "dictionary %u (%u page reads), total %u",
           (unsigned)s_scan_no, (unsigned)capture_ms, (unsigned)caps_ms, (unsigned)decode_ms,
-          one_pass ? "one decode + lines" : "decodes + lines", (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
+          tap ? "direct read: lines" : one_pass ? "one decode + lines" : "decodes + lines", (unsigned)plan_ms, (unsigned)s_reload_ms, (unsigned)ocr_ms,
           (unsigned)dict_ms, (unsigned)pages, (unsigned)s_last_scan_ms);
 
+    const SafirOcrTimes *ot = safir_ocr_vocr_times();
+    evlog("scan #%u: detail us: prepare find %u, pass-2 decode %u; ocr find %u, bodies %u (%u lines, %u frames, %u "
+          "workers), head %u, %u lines without glyph fit", (unsigned)s_scan_no, (unsigned)ot->prep_find_us,
+          (unsigned)ot->prep_decode_us, (unsigned)ot->find_us, (unsigned)ot->body_us, ot->lines, ot->frames,
+          ot->workers, (unsigned)ot->head_us, ot->unfitted);
+    unsigned mhz0 = 0, mhz1 = 0;
+    cpu_boost_rates(&mhz0, &mhz1);
+    evlog("scan #%u: cpu %u -> %u MHz", (unsigned)s_scan_no, mhz0, mhz1);
     evlog("scan #%u: %u lines, %u characters (plan %d)", (unsigned)s_scan_no, nlines, total_chars, plan_rc);
+    if (!total_chars && recognized) autobox_after_scan(rect, &ocr_res);
     if (total_chars == 0) {
         s_no_text = true;
+        s_tap_skip = tap && s_pre_fg; /* the retry looks at the other kind of picture */
         set_pill("No text found (%u ms)", (unsigned)s_last_scan_ms);
         snprintf(s_detail, sizeof(s_detail), "%s\n%s", safir_ocr_vocr_last_error(), s_region_status);
         return;
     }
     hook_calibrate(); /* the textbox grid for hooked text, when this screen shows it */
+    if (text_hook_finding()) hook_search_line(); /* also the search that starts by itself with a game */
+    autobox_after_scan(rect, &ocr_res);
+    history_from_scan();
     char timing[48];
     snprintf(timing, sizeof(timing), "%u ms (model %u)", (unsigned)s_last_scan_ms, (unsigned)s_reload_ms);
     set_result_pill(nlines, safir_ocr_vocr_is_placeholder() ? "[FAKE OCR] " : "", timing);
@@ -1059,27 +1409,43 @@ static void scan_process(void) {
 /* ------------------------------------------------------------------------- */
 static void refresh_game_region(void);
 
+/* This moment's thumbnail of the textbox, from the display's buffer (~1 ms, the game does not
+ * notice). A screenshot takes 30 times as long. */
+static bool prescan_direct_thumb(uint16_t *tw, uint16_t *th) {
+    if (!tap_on() || !screen_tap_begin(true)) return false;
+    const int rc = screen_tap_thumb8(s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb), tw, th);
+    screen_tap_end();
+    return rc == 0;
+}
+
 /* One poll, with s_engine_mx held. Returns the wait before the next poll, in ms. */
 static u32 prescan_poll(void) {
     u64 pid = 0;
-    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) return 2000; /* no game running */
-    refresh_game_region();
-    size_t jpeg_size = 0, lent = 0;
-    void *buf = lend_model_memory(&lent); /* a no-op when already lent */
-    if (!buf) return 2000;
-    Result rc = safir_capture_jpeg_only(buf, lent, &jpeg_size);
-    if (R_FAILED(rc)) {
-        if (s_pre_fails++ < 3 || s_pre_fails % 100 == 0)
-            evlog("instant scan: capture failed %04u-%04u (%u times)", 2000u + R_MODULE(rc), R_DESCRIPTION(rc),
-                  (unsigned)s_pre_fails);
-        return 1500;
+    if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || pid == 0) { /* no game running */
+        screen_tap_no_game();
+        return 2000;
     }
+    refresh_game_region();
     uint16_t tw = 0, th = 0;
-    int trc = safir_jpeg_thumb8((const uint8_t *)buf, jpeg_size, s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb),
-                                &tw, &th);
-    if (trc != 0) {
-        evlog("instant scan: thumbnail failed (%d)", trc);
-        return 1500;
+    const bool direct = prescan_direct_thumb(&tw, &th);
+    if (!direct) {
+        if (s_share_fb) return 1000; /* no memory for a screenshot while hidden: direct reads only */
+        size_t jpeg_size = 0, lent = 0;
+        void *buf = lend_model_memory(&lent); /* a no-op when already lent */
+        if (!buf) return 2000;
+        Result rc = safir_capture_jpeg_only(buf, lent, &jpeg_size);
+        if (R_FAILED(rc)) {
+            if (s_pre_fails++ < 3 || s_pre_fails % 100 == 0)
+                evlog("instant scan: capture failed %04u-%04u (%u times)", 2000u + R_MODULE(rc), R_DESCRIPTION(rc),
+                      (unsigned)s_pre_fails);
+            return 1500;
+        }
+        int trc = safir_jpeg_thumb8((const uint8_t *)buf, jpeg_size, s_scan_rect, s_pre_thumb, sizeof(s_pre_thumb),
+                                    &tw, &th);
+        if (trc != 0) {
+            evlog("instant scan: thumbnail failed (%d)", trc);
+            return 1500;
+        }
     }
     ++s_pre_polls;
     const u64 t = now_ms();
@@ -1090,7 +1456,7 @@ static u32 prescan_poll(void) {
     }
     /* Text on screen: watch it closely. No text yet (perhaps an animated screen): try rarely,
      * each try re-reads the model from the SD card. */
-    const u32 gap = s_pre.have_mask ? 600 : s_pre_ready ? 1200 : 5000;
+    const u32 gap = s_pre.have_mask ? 600 : s_pre_ready ? 1200 : direct ? 3000 : 5000;
     if (safir_prescan_step(&s_pre, s_pre_thumb, tw, th, t, gap) == SAFIR_PRESCAN_RUN_OCR) {
         s_pre_ready = false;
         if (s_pre.last_diff_to_ocr == 0xFFFFFFFFu)
@@ -1098,11 +1464,21 @@ static u32 prescan_poll(void) {
         else
             evlog("instant scan: new text (%u cells changed, poll %u): scanning", (unsigned)s_pre.last_diff_to_ocr,
                   (unsigned)s_pre_polls);
-        run_scan_now_body(false); /* captures again and re-reads the model before the OCR */
+        safir_ocr_vocr_set_runner(nullptr, 1); /* the game keeps its cores */
+        if (s_share_fb) (void)run_scan_now(); /* the hidden popup's memory (prescan_thread has locked it) */
+        else run_scan_now_body(false);        /* captures again and re-reads the model before the OCR */
+        look_up_pending(true);
+        safir_ocr_vocr_set_runner(scan_threads_run, SAFIR_SCAN_WORKERS);
         evlog("instant scan: %zu words, model re-read in %u ms", s_scan_words.size(), (unsigned)s_reload_ms);
         safir_prescan_mark_ocr(&s_pre, now_ms()); /* also when no text: do not rescan the same picture */
         s_pre_ready = !s_scan_words.empty();
         safir_prescan_note_result(&s_pre, s_pre_ready); /* scans that find nothing back off */
+        if (s_auto_rescan) { /* the learned textbox does not show it all: the whole screen next */
+            s_auto_rescan = false;
+            s_pre_ready = false;
+            safir_prescan_reset(&s_pre);
+            return 50;
+        }
         /* Watch only where the text is (plus two cells), so animation beside it is ignored. */
         int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
         bool any_box = false;
@@ -1124,31 +1500,59 @@ static u32 prescan_poll(void) {
             safir_prescan_set_text_area(&s_pre, 0, 0, 0, 0);
         }
     }
-    return safir_prescan_interval_ms(&s_pre, now_ms());
+    const u32 wait = safir_prescan_interval_ms(&s_pre, now_ms());
+    return direct ? wait * 2 / 3 : wait;
 }
 
+/* With direct reads the thread also runs while instant scans are off: it looks for the game's
+ * frame buffers (~200 ms, once per game), so the first scan does not have to. */
 static void prescan_thread(void *) {
     while (!s_pre_quit) {
         u32 wait_ms = 500;
-        if (s_instant && s_pre_state && !s_pre_fg && !s_share_fb && s_ocr_loaded && s_dict_loaded && !s_scan_mid) {
+        const bool poll = s_instant && s_pre_state && s_ocr_loaded && s_dict_loaded && !s_scan_mid;
+        if (!s_pre_fg && !poll && tap_on()) {
+            u64 pid = 0;
+            wait_ms = R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid && tap_ready() ? 2000 : 1000;
+        } else if (!s_pre_fg && poll) {
+            /* The popup's memory first, as a frame does: a frame waits until the scan is done. */
+            const bool frames = s_share_fb;
+            if (frames) tsl::gfx::Renderer::lockFrames();
             mutexLock(&s_engine_mx);
             if (!s_pre_fg && !s_pre_quit && !s_scan_mid) wait_ms = prescan_poll();
             mutexUnlock(&s_engine_mx);
+            if (frames) tsl::gfx::Renderer::unlockFrames();
         }
         waitSingle(waiterForUEvent(&s_pre_wake), (u64)wait_ms * 1000000ULL);
     }
 }
 
-/* Allocates the JPEG buffer and starts the thread. False (with a note) when memory is short. */
+static bool prescan_start_thread(void) {
+    if (s_pre_started) return true;
+    ueventCreate(&s_pre_wake, true);
+    s_pre_quit = false;
+    /* The stack comes from libnx (stack_mem NULL: it allocates and frees it). */
+    Result rc = threadCreate(&s_pre_thread, prescan_thread, nullptr, nullptr, kPrescanStackBytes, 0x3B, -2);
+    if (R_FAILED(rc)) return false;
+    rc = threadStart(&s_pre_thread);
+    if (R_FAILED(rc)) {
+        threadClose(&s_pre_thread);
+        return false;
+    }
+    s_pre_started = true;
+    s_pre_bytes += kPrescanStackBytes;
+    return true;
+}
+
+/* Allocates the state and starts the thread. False (with a note) when memory is short. */
 static bool prescan_enable(char *note, size_t note_cap) {
-    if (s_share_fb) {
+    if (s_share_fb && !s_tap_mem) {
         snprintf(note, note_cap, s_share_fb_cfg ? "Not available with share_popup_memory=1."
                                                 : "Not available: Normal shares the popup's memory (OCR model Small allows it).");
         return false;
     }
     if (!s_pre_state) {
         /* State + thread stack, and still room for a scan's crop block. */
-        const size_t need = sizeof(PrescanState) + kPrescanStackBytes + kCaptureBlockBytes + 32 * 1024;
+        const size_t need = sizeof(PrescanState) + (s_pre_started ? 0 : kPrescanStackBytes) + kCaptureBlockBytes + 32 * 1024;
         if (largest_free_block() < need) {
             snprintf(note, note_cap, "Not enough memory (%zu KB free, needs %zu KB). Try a smaller popup.",
                      largest_free_block() / 1024, need / 1024);
@@ -1159,18 +1563,11 @@ static bool prescan_enable(char *note, size_t note_cap) {
             snprintf(note, note_cap, "Not enough memory for instant scans.");
             return false;
         }
+        s_pre_bytes += sizeof(PrescanState);
     }
-    if (!s_pre_started) {
-        ueventCreate(&s_pre_wake, true);
-        s_pre_quit = false;
-        /* 64 KB stack from libnx (stack_mem NULL: it allocates and frees it). */
-        Result rc = threadCreate(&s_pre_thread, prescan_thread, nullptr, nullptr, kPrescanStackBytes, 0x3B, -2);
-        if (R_SUCCEEDED(rc)) rc = threadStart(&s_pre_thread);
-        if (R_FAILED(rc)) {
-            snprintf(note, note_cap, "Could not start the background thread (%x).", (unsigned)rc);
-            return false;
-        }
-        s_pre_started = true;
+    if (!prescan_start_thread()) {
+        snprintf(note, note_cap, "Could not start the background thread.");
+        return false;
     }
     safir_prescan_reset(&s_pre);
     s_pre_ready = false;
@@ -1188,50 +1585,280 @@ static void prescan_stop_thread(void) {
 }
 
 /* ---- Anki (AnkiConnect on a PC): one job at a time on its own thread, because sockets
- * block for seconds. Buffers are static (about 25 KB); the sockets are opened per job. */
-static SafirAnkiSettings s_anki;
+ * block for seconds. Buffers are static (about 24 KB); the sockets are opened per job.
+ * A card goes to the SD card first and is deleted when Anki has it, so a card made without the PC
+ * waits there and goes with the next one. */
 static bool s_card_preview = false;
 static char s_card_result[160] = {};
-static bool s_card_sentence = true;
-static char s_anki_front[512], s_anki_back[4096];
-static char s_anki_req[6144], s_anki_http[8192], s_anki_resp[4096];
+static bool s_card_sentence = true, s_card_picture = true;
+static char s_anki_text[8192];  /* a card as text, then Anki's reply */
+static char s_anki_req[10240];  /* a request; the file buffer while the picture is written */
+static char s_anki_card[24];    /* the new card's file name, "" when only the waiting ones are sent */
+static std::atomic<int> s_anki_waiting{ 0 };
 static char s_anki_found[8][16];
 static int s_anki_found_n = 0;
+static bool s_anki_no_picture = false; /* the new card was to have one */
+static bool s_anki_new_pc = false; /* the first PC was just found: its lists are read, Lapis is chosen */
 enum AnkiJob { ANKI_IDLE, ANKI_SEND, ANKI_SCAN, ANKI_LISTS, ANKI_FIELDS };
 /* Decks, note types and the note type's fields from AnkiConnect, for the Settings rows (there
  * is no keyboard in the overlay). Written by the Anki thread, read when no job runs. -1: not
  * loaded. */
-static char s_anki_decks[16][64];
+#define ANKI_NAMES 32
+static char s_anki_decks[ANKI_NAMES][64];
 static int s_anki_decks_n = -1;
-static char s_anki_models[16][64];
+static char s_anki_models[ANKI_NAMES][64];
 static int s_anki_models_n = -1;
-static char s_anki_fields[8][64];
+static char s_anki_fields[24][64]; /* Lapis has 22 */
 static int s_anki_fields_n = -1;
 static char s_anki_job_model[64];
+static SafirAnkiSettings s_anki_job_set; /* the settings as they were when the job began */
+static volatile bool s_anki_stop = false;
 static AnkiJob s_anki_job = ANKI_IDLE;
 static Thread s_anki_thread;
 static bool s_anki_thread_live = false;
 static std::atomic<bool> s_anki_done{ false };
 static char s_anki_msg[160];
-static char s_anki_job_host[48];
-static char s_anki_log[160]; /* written by the Anki thread, logged by anki_poll (main thread) */
+static char s_anki_log[224]; /* written by the Anki thread, logged by anki_poll (main thread) */
 static void save_config(const char *combo);
 static char s_scan_combo_name[96] = "ZL+ZR";
 
-/* One POST; HTTP status (0: no connection) and the body. */
-static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms) {
+/* The bytes of one POST in order: the head, the body up to the picture, the picture as base64, the rest. */
+struct AnkiPost {
+    char head[256];
+    const char *part[3];
+    size_t len[3];
+    FILE *picture;
+    size_t left; /* bytes of the picture still to come */
+    int at;
+    char b64[2048];
+    uint8_t raw[1536];
+};
+static long anki_next(void *user, const char **p) {
+    AnkiPost &a = *(AnkiPost *)user;
+    for (; a.at < 4; ++a.at) {
+        if (a.at == 2) {
+            if (!a.left) continue;
+            const size_t n = std::min(a.left, sizeof(a.raw));
+            if (fread(a.raw, 1, n, a.picture) != n) return -1;
+            a.left -= n;
+            *p = a.b64;
+            return (long)safir_base64(a.raw, n, a.b64);
+        }
+        const int k = a.at < 2 ? a.at : 2;
+        if (!a.len[k]) continue;
+        *p = a.part[k];
+        const long n = (long)a.len[k];
+        a.len[k] = 0;
+        return n;
+    }
+    return 0;
+}
+
+/* One POST; HTTP status (0: no connection) and the body. The picture's bytes go in at `split`. */
+static int anki_post(const char *host, const char *json, const char **body, size_t *body_len, int timeout_ms,
+                     size_t split = 0, FILE *picture = nullptr, size_t picture_len = 0) {
     *body = "";
     *body_len = 0;
-    const size_t n = safir_anki_http_post(host, SAFIR_ANKI_PORT, json, s_anki_http, sizeof(s_anki_http));
-    if (n == 0) return 0;
-    const int got = safir_net_post(host, SAFIR_ANKI_PORT, s_anki_http, n, s_anki_resp, sizeof(s_anki_resp), timeout_ms);
+    AnkiPost a;
+    const size_t len = strlen(json);
+    if (!picture) picture_len = 0;
+    a.part[0] = a.head;
+    a.len[0] = safir_anki_http_head(host, SAFIR_ANKI_PORT, len + (picture_len + 2) / 3 * 4, a.head, sizeof(a.head));
+    a.part[1] = json;
+    a.len[1] = split;
+    a.part[2] = json + split;
+    a.len[2] = len - split;
+    a.picture = picture;
+    a.left = picture_len;
+    a.at = 0;
+    if (!a.len[0]) return 0;
+    const int got = safir_net_send(host, SAFIR_ANKI_PORT, anki_next, &a, s_anki_text, sizeof(s_anki_text), timeout_ms);
     if (got <= 0) return 0;
-    return safir_anki_http_status(s_anki_resp, (size_t)got, body, body_len);
+    return safir_anki_http_status(s_anki_text, (size_t)got, body, body_len);
+}
+
+static bool picture_write(void *user, const void *data, size_t n) { return fwrite(data, 1, n, (FILE *)user) == n; }
+
+/* The game's screen without Safir as a JPEG file, about 150 KB. 0, or what went wrong. */
+static int save_game_picture(const char *path, char *times, size_t cap) {
+    times[0] = '\0';
+    if (!tap_on()) return -20;
+    /* A game's animations go on meanwhile, so it must be short: not on the core that draws the popup, and
+     * above the game's threads for these ~100 ms, like the scan's helpers (scan_threads.c). */
+    s32 core = -1, prio = 0x3B;
+    u64 mask = 0;
+    svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE);
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    const u64 t0 = armGetSystemTick();
+    bool ready = screen_tap_begin(true);
+    for (int i = 0; i < 3 && !ready; ++i) { /* the frame's buffer is looked for one second after it is missed */
+        svcSleepThread(400000000LL);
+        ready = screen_tap_begin(true);
+    }
+    if (!ready) return -21;
+    screen_tap_end();
+    FILE *f = fopen(path, "wb");
+    if (!f) return -22;
+    enum { W = 960, H = 540, STRIDE = W * 4 };
+    uint8_t strip[STRIDE * 8]; /* 30 KB of the thread's stack */
+    SafirJpegEnc enc;
+    setvbuf(f, s_anki_req, _IOFBF, sizeof(s_anki_req));
+    if (R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1ull << 1))) svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
+    const u64 t1 = armGetSystemTick();
+    u64 reading = 0;
+    int rc = safir_jpeg_enc_begin(&enc, W, H, 85, picture_write, f) ? 0 : -23;
+    for (uint32_t y = 0; y < H && !rc; y += 8) {
+        const u64 t = armGetSystemTick();
+        rc = screen_tap_strip(W, H, y, strip, STRIDE);
+        reading += armGetSystemTick() - t;
+        if (!rc && !safir_jpeg_enc_rows(&enc, strip, STRIDE)) rc = -24;
+    }
+    if (!safir_jpeg_enc_end(&enc) && !rc) rc = -24;
+    svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)prio);
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
+    if (fclose(f) != 0 && !rc) rc = -25;
+    if (rc) remove(path);
+    const u64 t2 = armGetSystemTick();
+    snprintf(times, cap, "find %u, read %u, encode and write %u ms", (unsigned)(armTicksToNs(t1 - t0) / 1000000),
+             (unsigned)(armTicksToNs(reading) / 1000000), (unsigned)(armTicksToNs(t2 - t1 - reading) / 1000000));
+    return rc;
+}
+
+static void anki_card_path(char (&out)[64], const char *card, const char *ext) {
+    snprintf(out, sizeof(out), ANKI_CARDS "/%s%s", card, ext);
+}
+
+/* Sends one card from the SD card and deletes it when Anki has it. */
+static SafirAnkiReply anki_send_card(const char *card) {
+    char path[64], pic[64];
+    anki_card_path(path, card, ".txt");
+    anki_card_path(pic, card, ".jpg");
+    size_t n = 0;
+    if (FILE *f = fopen(path, "rb")) {
+        n = fread(s_anki_text, 1, sizeof(s_anki_text) - 1, f);
+        fclose(f);
+    }
+    s_anki_text[n] = '\0';
+    SafirAnkiNote note;
+    if (!safir_anki_note_read(s_anki_text, &note)) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Unable to read the card from the SD card.");
+        return SAFIR_ANKI_REFUSED;
+    }
+    FILE *f = note.picture ? fopen(pic, "rb") : nullptr;
+    long size = 0;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+    }
+    if (size <= 0) note.picture = nullptr;
+    size_t split = 0;
+    SafirAnkiReply reply = SAFIR_ANKI_REFUSED;
+    if (safir_anki_add_note_request(&s_anki_job_set, &note, s_anki_req, sizeof(s_anki_req), &split) == 0) {
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "Card too long. Try without context.");
+    } else {
+        const char *body;
+        size_t blen;
+        const int st = anki_post(s_anki_job_set.host, s_anki_req, &body, &blen, 8000, split, split ? f : nullptr, (size_t)size);
+        reply = safir_anki_reply(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+    }
+    if (f) fclose(f);
+    if (reply >= SAFIR_ANKI_DUPLICATE) {
+        remove(path);
+        remove(pic);
+    }
+    return reply;
+}
+
+/* The cards on the SD card; the names of the first `max` in list. */
+static int anki_waiting_cards(char (*list)[24], int max) {
+    int n = 0;
+    if (DIR *d = opendir(ANKI_CARDS)) {
+        while (const dirent *e = readdir(d)) {
+            const size_t len = strlen(e->d_name);
+            if (len < 5 || len - 4 >= 24 || strcmp(e->d_name + len - 4, ".txt") != 0) continue;
+            if (n < max) snprintf(list[n], 24, "%.*s", (int)(len - 4), e->d_name);
+            ++n;
+        }
+        closedir(d);
+    }
+    return n;
+}
+
+/* The new card, then the ones that wait. A card that Anki refuses although it took the one before is
+ * set aside (.refused): it would be refused each time. */
+static void anki_send_job(bool network) {
+    char list[48][24], first[160] = "";
+    SafirAnkiReply reply = SAFIR_ANKI_NO_ANSWER;
+    if (s_anki_card[0] && network) {
+        reply = anki_send_card(s_anki_card);
+        snprintf(first, sizeof(first), "%s%s", s_anki_msg,
+                 reply == SAFIR_ANKI_ADDED && s_anki_no_picture ? " (no picture)" : "");
+    }
+    int total = anki_waiting_cards(list, 48), sent = 0;
+    bool taken = reply >= SAFIR_ANKI_DUPLICATE;
+    if (network && (!s_anki_card[0] || taken)) {
+        int gone = 0;
+        for (int i = 0; i < std::min(total, 48) && !s_anki_stop; ++i) {
+            const SafirAnkiReply r = anki_send_card(list[i]);
+            if (r >= SAFIR_ANKI_DUPLICATE) ++sent, ++gone, taken = true;
+            else if (r == SAFIR_ANKI_NO_ANSWER || !taken) break; /* the settings are wrong, not the card */
+            else {
+                char from[64], to[64];
+                anki_card_path(from, list[i], ".txt");
+                anki_card_path(to, list[i], ".refused");
+                if (rename(from, to) == 0) ++gone;
+            }
+        }
+        total -= gone;
+    }
+    s_anki_waiting = total;
+    char more[64] = "";
+    if (sent) snprintf(more, sizeof(more), "%d waiting card%s sent. ", sent, sent == 1 ? "" : "s");
+    if (total) snprintf(more + strlen(more), sizeof(more) - strlen(more), "%d on the SD card.", total);
+    if (!network) snprintf(s_anki_msg, sizeof(s_anki_msg), "No network. %s", more);
+    else if (first[0]) snprintf(s_anki_msg, sizeof(s_anki_msg), "%.90s%s%s", first, more[0] ? ". " : "", more);
+    else if (!sent) snprintf(s_anki_msg + strlen(s_anki_msg), sizeof(s_anki_msg) - strlen(s_anki_msg), ". %s", more);
+    else snprintf(s_anki_msg, sizeof(s_anki_msg), "%s", more);
+}
+
+static bool copy_file(const char *from, const char *to) {
+    FILE *in = fopen(from, "rb"), *out = in ? fopen(to, "wb") : nullptr;
+    bool ok = out != nullptr;
+    size_t n;
+    while (ok && (n = fread(s_anki_req, 1, sizeof(s_anki_req), in)) > 0) ok = fwrite(s_anki_req, 1, n, out) == n;
+    if (in) fclose(in);
+    if (out) ok = fclose(out) == 0 && ok;
+    return ok;
+}
+
+/* Before the network: the picture first, while the game still shows the line. */
+static void anki_keep_card(void) {
+    mkdir(ANKI_CARDS, 0777);
+    char path[64], text[64];
+    anki_card_path(path, s_anki_card, ".jpg");
+    anki_card_path(text, s_anki_card, ".txt");
+    int prc = 0;
+    char times[80] = "not asked for";
+    if (strstr(s_anki_text, "\npicture\t")) {
+        prc = save_game_picture(path, times, sizeof(times));
+        if (prc && s_scan_picture && s_scan_picture == s_scan_no && !s_hook_view && copy_file(ANKI_SCAN_PICTURE, path)) prc = 1;
+        s_anki_no_picture = prc < 0;
+    }
+    bool ok = false;
+    if (FILE *f = fopen(text, "wb")) {
+        ok = fputs(s_anki_text, f) >= 0;
+        ok = fclose(f) == 0 && ok;
+    }
+    snprintf(s_anki_log, sizeof(s_anki_log), "anki card %s: %s, picture %d (%s; %s)", s_anki_card,
+             ok ? "kept" : "NOT written", prc, times, screen_tap_status());
 }
 
 static void anki_thread(void *) {
+    if (s_anki_job == ANKI_SEND && s_anki_card[0]) anki_keep_card();
     if (safir_net_wifi() == 0) {
-        snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: no network. Connect the Switch to Wi-Fi.");
+        if (s_anki_job == ANKI_SEND) anki_send_job(false);
+        else snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki: no network. Connect the Switch to Wi-Fi.");
         s_anki_done = true;
         return;
     }
@@ -1248,30 +1875,31 @@ static void anki_thread(void *) {
     const char *body;
     size_t blen;
     if (s_anki_job == ANKI_SEND) {
-        const int st = anki_post(s_anki_job_host, s_anki_req, &body, &blen, 4000);
-        safir_anki_reply_message(st, body, blen, s_anki_msg, sizeof(s_anki_msg));
+        anki_send_job(true);
     } else if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) {
         static char req[256];
         int st = 0;
         if (s_anki_job == ANKI_LISTS) {
             s_anki_decks_n = s_anki_models_n = -1;
-            if (safir_anki_list_request(&s_anki, "deckNames", nullptr, req, sizeof(req))) {
-                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-                s_anki_decks_n = safir_anki_parse_names(st, body, blen, s_anki_decks, 16);
+            if (safir_anki_list_request(&s_anki_job_set, "deckNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_set.host, req, &body, &blen, 3000);
+                s_anki_decks_n = safir_anki_parse_names(st, body, blen, s_anki_decks, ANKI_NAMES);
             }
-            if (s_anki_decks_n >= 0 && safir_anki_list_request(&s_anki, "modelNames", nullptr, req, sizeof(req))) {
-                st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-                s_anki_models_n = safir_anki_parse_names(st, body, blen, s_anki_models, 16);
+            if (s_anki_decks_n >= 0 && safir_anki_list_request(&s_anki_job_set, "modelNames", nullptr, req, sizeof(req))) {
+                st = anki_post(s_anki_job_set.host, req, &body, &blen, 3000);
+                s_anki_models_n = safir_anki_parse_names(st, body, blen, s_anki_models, ANKI_NAMES);
             }
+            for (int i = 0; i < s_anki_models_n && s_anki_new_pc; ++i)
+                if (strcmp(s_anki_models[i], "Lapis") == 0) snprintf(s_anki_job_model, sizeof(s_anki_job_model), "Lapis");
         }
         s_anki_fields_n = -1;
         if ((s_anki_job == ANKI_FIELDS || s_anki_models_n >= 0) &&
-            safir_anki_list_request(&s_anki, "modelFieldNames", s_anki_job_model, req, sizeof(req))) {
-            st = anki_post(s_anki_job_host, req, &body, &blen, 3000);
-            s_anki_fields_n = safir_anki_parse_names(st, body, blen, s_anki_fields, 8);
+            safir_anki_list_request(&s_anki_job_set, "modelFieldNames", s_anki_job_model, req, sizeof(req))) {
+            st = anki_post(s_anki_job_set.host, req, &body, &blen, 3000);
+            s_anki_fields_n = safir_anki_parse_names(st, body, blen, s_anki_fields, sizeof(s_anki_fields) / sizeof(s_anki_fields[0]));
         }
         if (st == 0)
-            snprintf(s_anki_msg, sizeof(s_anki_msg), "No answer from Anki at %s. Is Anki open?", s_anki_job_host);
+            snprintf(s_anki_msg, sizeof(s_anki_msg), "No answer from Anki at %s. Is Anki open?", s_anki_job_set.host);
         else if (s_anki_job == ANKI_LISTS && (s_anki_decks_n < 0 || s_anki_models_n < 0))
             snprintf(s_anki_msg, sizeof(s_anki_msg), "Anki did not list its decks (HTTP %d). Wrong key?", st);
         else if (s_anki_fields_n < 2)
@@ -1325,10 +1953,11 @@ static bool anki_start(AnkiJob job) {
     anki_join();
     s_anki_job = job;
     s_anki_done = false;
+    s_anki_no_picture = false;
     s_anki_log[0] = '\0';
-    snprintf(s_anki_job_host, sizeof(s_anki_job_host), "%s", s_anki.host);
+    s_anki_job_set = s_anki;
     snprintf(s_anki_job_model, sizeof(s_anki_job_model), "%s", s_anki.model);
-    Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, 0x8000, 0x3B, -2);
+    Result rc = threadCreate(&s_anki_thread, anki_thread, nullptr, nullptr, job == ANKI_SEND ? 0x10000 : 0x8000, 0x3B, -2);
     if (R_FAILED(rc)) {
         s_anki_job = ANKI_IDLE;
         return false;
@@ -1352,8 +1981,18 @@ static bool anki_poll(char *note, size_t note_cap) {
     if (job == ANKI_SEND) snprintf(s_card_result, sizeof(s_card_result), "%s", s_anki_msg);
     if (s_anki_log[0]) evlog("%s", s_anki_log);
     evlog("anki: %s", s_anki_msg);
+    const bool first_lists = job == ANKI_LISTS && s_anki_new_pc;
+    if (job == ANKI_LISTS) s_anki_new_pc = false;
+    const bool lapis = safir_anki_fields_are_lapis(s_anki_fields, s_anki_fields_n);
+    if (first_lists && lapis) snprintf(s_anki.model, sizeof(s_anki.model), "%.31s", s_anki_job_model);
     if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
-        strcmp(s_anki_job_model, s_anki.model) == 0) {
+        strcmp(s_anki_job_model, s_anki.model) == 0 && lapis) {
+        snprintf(s_anki.front, sizeof(s_anki.front), SAFIR_LAPIS_WORD);
+        snprintf(s_anki.back, sizeof(s_anki.back), SAFIR_LAPIS_ANSWER);
+        snprintf(s_anki_msg, sizeof(s_anki_msg), "%s cards: every field is filled in, with a picture.", s_anki.model);
+        save_config(s_scan_combo_name);
+    } else if ((job == ANKI_LISTS || job == ANKI_FIELDS) && s_anki_fields_n >= 2 &&
+               strcmp(s_anki_job_model, s_anki.model) == 0) {
         bool front = false, back = false;
         for (int i = 0; i < s_anki_fields_n; ++i) {
             front |= !strcmp(s_anki_fields[i], s_anki.front);
@@ -1373,8 +2012,15 @@ static bool anki_poll(char *note, size_t note_cap) {
     if (job == ANKI_SCAN && s_anki_found_n > 0) {
         bool keep = false;
         for (int i = 0; i < s_anki_found_n; ++i) keep |= strcmp(s_anki_found[i], s_anki.host) == 0;
+        const bool first = !s_anki.host[0];
         if (!keep) snprintf(s_anki.host, sizeof(s_anki.host), "%s", s_anki_found[0]);
         save_config(s_scan_combo_name);
+        if (first) { /* its decks and note types right away */
+            snprintf(note, note_cap, "%s", s_anki_msg);
+            s_anki_new_pc = true;
+            anki_start(ANKI_LISTS);
+            return true;
+        }
     }
     snprintf(note, note_cap, "%s", s_anki_msg);
     return true;
@@ -1413,11 +2059,17 @@ static void save_config(const char *combo) {
                "; The popup is drawn 1:1 (sharp); 384 px tall. 640 = 0.98 MB, 768 = 1.18 MB.\n"
                "popup_width=%s\n"
                "; OCR model: auto (Normal when the overlay memory has room, else Small), small, normal or large.\n"
+               "; Large reads the hardest text best; a screen full of text takes about twice as long.\n"
                "; Normal (VOCR6.2_N_w8g2.vocr) makes about half the mistakes and needs ~220 KB more memory.\n"
                "ocr_model=%s\n"
                "; 1: the OCR model borrows the popup's memory during a scan instead of its own (saves\n"
                "; ~0.6-1.2 MB; the popup is hidden while scanning). Experimental.\n"
                "share_popup_memory=%d\n"
+               "; 1: raise the CPU clock to 1785 MHz while a scan computes (less than a second), 0: never.\n"
+               "cpu_boost=%d\n"
+               "; 1: scans read the game's picture straight from its memory and use a system screenshot\n"
+               "; (slower) only when that fails. 0: always a system screenshot.\n"
+               "direct_read=%d\n"
                "; Line finder: textspot8 (learned spotter, reads small two-line panels) or classic.\n"
                "line_finder=%s\n"
                "; 1: touching the screen with two fingers also opens Safir and scans (for games that use ZL+ZR).\n"
@@ -1425,8 +2077,11 @@ static void save_config(const char *combo) {
                "; 1: instant scans. While Safir is hidden it watches the textbox and reads new text in the\n"
                "; background, so opening it shows the words at once. Uses ~110 KB and some battery.\n"
                "instant_scan=%d\n"
+               "; 1: after three lines at the same place Safir reads only that textbox (games.ini textbox=auto).\n"
+               "auto_textbox=%d\n"
                "; 1: text hooks. For games with a script in sdmc:/switch/safir/hooks/ Safir reads the text\n"
                "; from the game itself, so opening it shows the words at once. Uses ~230 KB. Off with cheats.\n"
+               "; Settings > Find a text hook finds one for other games and versions (hooks/local/found.txt).\n"
                "text_hook=%d\n"
                "; 1: when a game's script has no addresses for the installed version, try the script's own\n"
                "; version anyway (they often still fit after a small update). 0: no hooks then.\n"
@@ -1435,9 +2090,12 @@ static void save_config(const char *combo) {
                "hook_panel=%d\npitch_accent=%d\n",
             combo, width,
             s_ocr_model_pref == OCR_MODEL_SMALL ? "small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "large" : "auto",
-            s_share_fb_cfg ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
-            s_instant ? 1 : 0, s_hook_on ? 1 : 0, s_hook_any_version ? 1 : 0,
+            s_share_fb_cfg ? 1 : 0, s_cpu_boost ? 1 : 0, s_direct_read ? 1 : 0, s_use_spotter ? "textspot8" : "classic", tsl::cfg::twoFingerLaunch ? 1 : 0,
+            s_instant ? 1 : 0, s_auto_box ? 1 : 0, s_hook_on ? 1 : 0, s_hook_any_version ? 1 : 0,
             s_hook_panel_cfg ? 1 : 0, s_pitch ? 1 : 0);
+#ifdef SAFIR_DEV
+    fprintf(f, "; Test builds: keep each scan's screenshot as scan_1..4.jpg.\nsave_scans=%d\n", s_save_scans ? 1 : 0);
+#endif
     fprintf(f, "; Anki (AnkiConnect add-on on a PC; Settings > Anki PC finds it). In AnkiConnect's config\n"
                "; set \"webBindAddress\": \"0.0.0.0\" so the Switch can reach it. - in the popup previews a card.\n"
                "anki_host=%s\nanki_deck=%s\nanki_model=%s\nanki_front=%s\nanki_back=%s\nanki_key=%s\n",
@@ -1464,7 +2122,11 @@ static void load_scan_combo(void) {
             trim(key);
             trim(val);
             if (key == "scan_combo" && !val.empty()) combo = val;
+#ifdef SAFIR_DEV
+            if (key == "save_scans") s_save_scans = (val == "1" || val == "on" || val == "true");
+#endif
             if (key == "instant_scan") s_instant = (val == "1" || val == "on" || val == "true");
+            if (key == "auto_textbox") s_auto_box = !(val == "0" || val == "off" || val == "false");
             if (key == "text_hook") s_hook_on = !(val == "0" || val == "off" || val == "false");
             if (key == "text_hook_any_version") s_hook_any_version = (val == "1" || val == "on" || val == "true");
             if (key == "anki_host") snprintf(s_anki.host, sizeof(s_anki.host), "%s", val.c_str());
@@ -1477,6 +2139,8 @@ static void load_scan_combo(void) {
                 s_ocr_model_pref = val == "small" ? OCR_MODEL_SMALL : val == "normal" ? OCR_MODEL_NORMAL : val == "large" ? OCR_MODEL_LARGE : OCR_MODEL_AUTO;
             }
             if (key == "share_popup_memory") s_share_fb = s_share_fb_cfg = (val == "1" || val == "on" || val == "true");
+            if (key == "direct_read") s_direct_read = !(val == "0" || val == "off" || val == "false");
+            if (key == "cpu_boost") s_cpu_boost = !(val == "0" || val == "off" || val == "false");
             if (key == "line_finder") s_use_spotter = (val != "classic");
             if (key == "pitch_accent") s_pitch = (val == "1" || val == "true" || val == "on");
             if (key == "hook_panel") s_hook_panel_cfg = (val == "1" || val == "on" || val == "true");
@@ -1630,6 +2294,23 @@ static void load_entries(int word) {
     line.char_count = (uint16_t)std::min<size_t>(cps.size(), SAFIR_MAX_CHARS_PER_LINE);
     for (uint16_t k = 0; k < line.char_count; ++k) line.chars[k].codepoint = cps[k];
 
+    /* Names: in front of the dictionary when the word is one, else after it, and never one that is
+     * shorter than the word. */
+    static SafirName names[4];
+    const size_t nn = safir_names_find(&s_names, cps.data() + w.char_start, cps.size() - w.char_start, names, 4);
+    auto add_names = [&](bool word) {
+        for (size_t i = 0; i < nn; ++i) {
+            if (names[i].chars < w.char_count || (w.name && names[i].chars == w.char_count) != word) continue;
+            std::string s;
+            for (size_t k = 0; k < names[i].chars; ++k) {
+                char u[4];
+                s.append(u, safir_utf8_encode(cps[w.char_start + k], u));
+            }
+            s_entries.push_back({ s, names[i].reading, "", names[i].gloss, s });
+        }
+    };
+    add_names(true);
+
     static SafirDictMatch matches[kMaxEntries];
     static char gloss[1536];
     size_t n = safir_dict_lookup_all(&s_switch_dict, &line, w.char_start, matches, kMaxEntries);
@@ -1649,10 +2330,12 @@ static void load_entries(int word) {
         safir_text_line_to_utf8(&piece, surface, sizeof(surface));
         s_entries.push_back({ hw, strcmp(rd, hw) == 0 ? std::string() : std::string(rd), matches[i].rule, gloss, surface });
     }
+    add_names(false);
 }
 
 static void select_word(int idx) {
     if (s_scan_words.empty()) { s_sel = -1; s_popup = false; return; }
+    if (idx < 0 || idx >= (int)s_scan_words.size()) look_up_pending(true); /* before wrapping around */
     int n = (int)s_scan_words.size();
     s_sel = ((idx % n) + n) % n;
     s_popup = true;
@@ -1663,6 +2346,7 @@ static void select_word(int idx) {
 /* Nearest word on the previous (dir -1) / next (dir +1) line, by horizontal centre. */
 static void select_line(int dir) {
     if (s_sel < 0) { select_word(0); return; }
+    if (s_scan_words[s_sel].line == s_scan_words.back().line) look_up_pending(false);
     const ScanWord &cur = s_scan_words[s_sel];
     int target_line = -1;
     for (const ScanWord &w : s_scan_words) {
@@ -1695,13 +2379,41 @@ static void add_to_anki(void) {
     }
     const ScanWord &w = s_scan_words[s_sel];
     const EntryView &e = s_entries[s_entry];
-    const std::vector<uint32_t> *line = w.line < s_scan_lines.size() ? &s_scan_lines[w.line] : nullptr;
-    char source[32];
-    snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
-    if (!safir_anki_card(e.headword.c_str(), e.reading.c_str(), e.gloss.c_str(), s_card_sentence && line ? line->data() : nullptr,
-                    line ? line->size() : 0, w.char_start, w.char_count, s_title_id ? source : "", s_anki_front,
-                    sizeof(s_anki_front), s_anki_back, sizeof(s_anki_back)) ||
-        safir_anki_add_note_request(&s_anki, s_anki_front, s_anki_back, s_anki_req, sizeof(s_anki_req)) == 0) {
+    SafirAnkiNote note = {};
+    note.word = e.headword.c_str();
+    note.reading = e.reading.c_str();
+    note.gloss = e.gloss.c_str();
+    std::string sentence;
+    if (s_card_sentence && w.line < s_scan_lines.size()) {
+        std::vector<SafirTextRow> rows;
+        for (const auto &l : s_scan_lines) rows.push_back({ l.data(), l.size() });
+        size_t first, last;
+        safir_text_same_text(rows.data(), rows.size(), w.line, &first, &last);
+        for (size_t k = first; k <= last; ++k)
+            for (size_t i = 0; i < rows[k].n; ++i) {
+                if (k == w.line && i == w.char_start) note.at = (uint32_t)sentence.size();
+                char u[4];
+                sentence.append(u, safir_utf8_encode(rows[k].cps[i], u));
+                if (k == w.line && i < (size_t)w.char_start + w.char_count) note.len = (uint32_t)sentence.size() - note.at;
+            }
+        note.sentence = sentence.c_str();
+    }
+    char pitch[64] = "", source[128], picture[40];
+    if (safir_anki_is_lapis(&s_anki)) {
+        if (FILE *pf = fopen(dict_update_path(true), "rb")) {
+            safir_pitch_lookup(pf, note.word, note.reading, pitch, sizeof(pitch));
+            safir_pitch_filter(note.reading[0] ? note.reading : note.word, pitch);
+            fclose(pf);
+        }
+        note.pitch = pitch;
+    }
+    snprintf(s_anki_card, sizeof(s_anki_card), "safir_%016llx", (unsigned long long)randomGet64());
+    snprintf(picture, sizeof(picture), "%s.jpg", s_anki_card);
+    if (safir_anki_is_lapis(&s_anki) && s_card_picture && !s_hist_line) note.picture = picture; /* the screen has moved on */
+    if (!text_hook_game_name(s_title_id, source, sizeof(source)))
+        snprintf(source, sizeof(source), "%016llX", (unsigned long long)s_title_id);
+    if (s_title_id) note.source = source;
+    if (safir_anki_note_write(&note, s_anki_text, sizeof(s_anki_text)) == 0) {
         snprintf(s_card_result, sizeof(s_card_result), "Card too long. Try without context.");
         return;
     }
@@ -1899,29 +2611,151 @@ static void restart_self(void) {
     envSetNextLoad("sdmc:/switch/.overlays/safir.ovl", "safir.ovl");
     tsl::impl::requestCloseFromThread();
 }
+
+#ifdef SAFIR_DEV
+static void dev_unload(void) {
+    s_restarting = true; /* onShow() returns at once; no next load is set, so Safir just exits */
+    tsl::impl::requestCloseFromThread();
+}
+static void dev_show(void) { tsl::impl::requestShowFromThread(); }
+
+/* config.ini again; what only a start can change stays as it is. */
+static void dev_reload_config(void) {
+    const bool instant = s_instant, share = s_share_fb, share_cfg = s_share_fb_cfg, hook = s_hook_on,
+               spot = s_use_spotter;
+    const int width = s_forced_popup_width, model = s_ocr_model_pref;
+    load_scan_combo();
+    s_instant = instant;
+    s_share_fb = share;
+    s_share_fb_cfg = share_cfg;
+    s_hook_on = hook;
+    s_use_spotter = spot;
+    s_forced_popup_width = width;
+    s_ocr_model_pref = model;
+    evlog("config.ini read again (cmd file)");
+}
+
+/* Command thread, also while the overlay is hidden: tools/console_harness.py reads it first. */
+static void dev_write_hook_state(void) {
+    FILE *f = fopen("sdmc:/switch/safir/hook_state.txt", "w");
+    if (!f) return;
+    char st[384];
+    u32 gen = 0;
+    text_hook_status(st, sizeof(st), &gen);
+    TextHookMeta meta = {};
+    (void)text_hook_snapshot_meta(nullptr, 0, &meta);
+    fprintf(f, "open=%d\ntitle_id=%016llX\nattached=%d\nseq=%u\nstatus=%s\n", tsl::impl::isOverlayOpen() ? 1 : 0,
+            (unsigned long long)meta.title, meta.attached, (unsigned)meta.seq, st);
+    fclose(f);
+}
+
+/* "tap ..." on the command thread: the direct frame reader, step by step (tap.log). */
+extern "C" bool s_vi_only; /* screen_tap.c */
+static void tap_log(const char *line) {
+    static bool started = false;
+    FILE *f = fopen("sdmc:/switch/safir/tap.log", started ? "a" : "w");
+    if (!f) return;
+    started = true;
+    fprintf(f, "%8llu ms  %s\n", (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ULL), line);
+    fclose(f);
+}
+static void dev_tap(const char *what) {
+    char b[200];
+    if (strcmp(what, "probe") == 0) {
+        screen_tap_probe(tap_log);
+    } else if (strcmp(what, "open") == 0) {
+        if (!s_tap_mem) s_tap_mem = aligned_alloc(0x1000, SCREEN_TAP_BYTES);
+        const bool ok = screen_tap_open(s_tap_mem, SCREEN_TAP_BYTES);
+        snprintf(b, sizeof(b), "tap open: %s: %s", ok ? "ok" : "FAILED", screen_tap_status());
+        tap_log(b);
+    } else if (strcmp(what, "ids") == 0) {
+        screen_tap_list(tap_log);
+    } else if (strcmp(what, "known") == 0) {
+        screen_tap_known(tap_log);
+    } else if (strcmp(what, "self") == 0) {
+        screen_tap_selftest(tap_log);
+    } else if (strcmp(what, "find") == 0 || strcmp(what, "findvi") == 0) {
+        screen_tap_forget(); /* no wait after earlier misses */
+        s_vi_only = what[4] != '\0';
+        bool ok = false;
+        for (int i = 0; i < 50 && !ok; ++i) {
+            ok = screen_tap_begin(true);
+            if (!ok) svcSleepThread(100000000);
+        }
+        if (ok) screen_tap_end();
+        s_vi_only = false; /* or the instant scans would miss the next game's frames */
+        snprintf(b, sizeof(b), "tap find: %s: %s", ok ? "ok" : "no", screen_tap_status());
+        tap_log(b);
+    } else if (strcmp(what, "shot") == 0) { /* full size, 90 rows at a time */
+        uint8_t *px = (uint8_t *)malloc(1280 * 90);
+        FILE *f = px ? fopen("sdmc:/switch/safir/tap.pgm", "wb") : nullptr;
+        int rc = 0;
+        u64 ticks = 0;
+        const bool ready = screen_tap_begin(false);
+        if (f && ready) {
+            fprintf(f, "P5\n1280 720\n255\n");
+            for (int y = 0; y < 720 && !rc; y += 90) {
+                const SafirJpegTarget t = { safir_rect_make(0, (uint16_t)y, 1280, 90), 1, px };
+                const u64 t0 = armGetSystemTick();
+                rc = screen_tap_crop(&t, 1);
+                ticks += armGetSystemTick() - t0;
+                fwrite(px, 1, 1280 * 90, f);
+            }
+        }
+        if (f) fclose(f);
+        if (ready) screen_tap_end();
+        free(px);
+        snprintf(b, sizeof(b), "tap shot: rc %d, 1280x720 in %u us; %s", rc, (unsigned)(armTicksToNs(ticks) / 1000), screen_tap_status());
+        tap_log(b);
+    } else if (strcmp(what, "close") == 0) {
+        screen_tap_close();
+        tap_log("tap close");
+    }
+}
+
+/* The frame just drawn, for tools/compose_shot.py: "SFB1", fb width, fb height, layer x, y, w, h
+ * (vi units), then block-linear RGBA4444. */
+static void dev_save_shot(void) {
+    const void *fb = tsl::gfx::Renderer::drawingFramebuffer();
+    FILE *f = fb ? fopen("sdmc:/switch/safir/shot.fb", "wb") : nullptr;
+    if (!f) return;
+    const u16 hd[6] = { tsl::cfg::FramebufferWidth, tsl::cfg::FramebufferHeight, tsl::cfg::LayerPosX,
+                        tsl::cfg::LayerPosY, tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
+    fwrite("SFB1", 1, 4, f);
+    fwrite(hd, sizeof(hd), 1, f);
+    fwrite(fb, 2, (size_t)tsl::cfg::FramebufferWidth * tsl::cfg::FramebufferHeight, f);
+    fclose(f);
+}
+#endif
+
 enum SettingRow {
     SET_GAME,        /* this game's textbox: info */
     SET_AUTO_BOX,    /* find the textbox on this screen */
     SET_EDIT_BOX,    /* draw it by hand */
     SET_GAME_RESET,  /* forget this game's textbox */
+    SET_AUTO_LEARN,  /* the automatic textbox, all games */
     SET_INSTANT,
     SET_TEXT_HOOK,
+    SET_FIND_HOOK,   /* search the game's memory for the line on the screen */
     SET_HOOK_PANEL,
     SET_COMBO,
     SET_PITCH,
     SET_DICTIONARIES,
     SET_APP_UPDATE,  /* download a newer safir.ovl */
     SET_OCR_MODEL,
+    SET_CPU_BOOST,
     SET_TOUCH_SCAN,
     SET_ANKI,        /* the PC with AnkiConnect */
     SET_ANKI_DECK,   /* picked from Anki's own list */
     SET_ANKI_MODEL,
     SET_ANKI_WORD,
     SET_ANKI_ANSWER,
+    SET_ANKI_WAITING, /* cards on the SD card that Anki does not have yet */
     SET_ROWS
 };
 
 static bool game_has_region(void) { return s_title_id != 0 && s_region_saved; }
+static SafirRect saved_box(void) { return s_region_auto ? s_autobox.box : s_scan_rect; }
 
 /* Textbox editor: a map of the last screenshot with the box on it. */
 static bool s_edit = false;
@@ -1933,6 +2767,15 @@ static u64 s_offered_title = 0;           /* the "textbox found" tip is shown on
 /* The editor's map when the last scan was not of the full screen: a fresh screenshot at 1/8
  * scale, captured into the model's memory like a scan. */
 static void refresh_editor_thumb(void) {
+    if (tap_on() && screen_tap_begin(true)) {
+        uint16_t tw = 0, th = 0;
+        const int rc = screen_tap_thumb8(safir_rect_make(0, 0, 1280, 720), s_scan_thumb, sizeof(s_scan_thumb), &tw, &th);
+        screen_tap_end();
+        if (rc == 0) {
+            s_scan_thumb_ok = true;
+            return;
+        }
+    }
     if (!s_ocr_loaded) return;
     size_t lent = 0, jpeg_size = 0;
     void *buf = lend_model_memory(&lent);
@@ -1972,8 +2815,9 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
             snprintf(value, vcap, "full screen");
         } else {
             snprintf(label, lcap, "Game %016llX textbox", (unsigned long long)s_title_id);
+            const SafirRect box = saved_box();
             if (game_has_region())
-                snprintf(value, vcap, "%u,%u %ux%u", s_scan_rect.x, s_scan_rect.y, s_scan_rect.w, s_scan_rect.h);
+                snprintf(value, vcap, "%s%u,%u %ux%u", s_region_auto ? "auto " : "", box.x, box.y, box.w, box.h);
             else snprintf(value, vcap, "full screen");
         }
         break;
@@ -1986,8 +2830,13 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(value, vcap, "A");
         break;
     case SET_GAME_RESET:
-        snprintf(label, lcap, "Reset this game (full screen again)");
-        snprintf(value, vcap, "%s", game_has_region() ? "A" : "-");
+        snprintf(label, lcap, "%s", s_region_off ? "Allow an automatic textbox in this game"
+                                                 : "Reset this game (full screen again)");
+        snprintf(value, vcap, "%s", game_has_region() || s_region_off ? "A" : "-");
+        break;
+    case SET_AUTO_LEARN:
+        snprintf(label, lcap, "Automatic textbox (after three lines)");
+        snprintf(value, vcap, "%s", s_auto_box ? "On" : "Off");
         break;
     case SET_INSTANT:
         snprintf(label, lcap, "Instant scan (reads new text in the background)");
@@ -1996,6 +2845,11 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_TEXT_HOOK:
         snprintf(label, lcap, "Text hooks: game text without OCR (after restart)");
         snprintf(value, vcap, "%s", !s_hook_on ? "Off" : s_hook_started ? "On" : s_hook_low_mem ? "Off: memory" : "On (restart)");
+        break;
+    case SET_FIND_HOOK:
+        snprintf(label, lcap, "Find a text hook for this game");
+        snprintf(value, vcap, "%s", !s_hook_started ? "-" : text_hook_finding() ? "searching (A: stop)" :
+                 text_hook_is_found() ? "found (A: remove)" : "A");
         break;
     case SET_HOOK_PANEL:
         snprintf(label, lcap, "Instant hook textbox");
@@ -2021,6 +2875,10 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
         snprintf(label, lcap, "OCR model (active: %s)", s_ocr_model_label);
         snprintf(value, vcap, "%s", s_ocr_model_pref == OCR_MODEL_SMALL ? "Small" : s_ocr_model_pref == OCR_MODEL_NORMAL ? "Normal" : s_ocr_model_pref == OCR_MODEL_LARGE ? "Large" : "Auto");
         break;
+    case SET_CPU_BOOST:
+        snprintf(label, lcap, "Faster scans (higher CPU clock)");
+        snprintf(value, vcap, "%s", s_cpu_boost ? "On" : "Off");
+        break;
     case SET_TOUCH_SCAN:
         snprintf(label, lcap, "Two-finger touch scans");
         snprintf(value, vcap, "%s", tsl::cfg::twoFingerLaunch ? "On" : "Off");
@@ -2036,11 +2894,17 @@ static void setting_text(int row, char *label, size_t lcap, char *value, size_t 
     case SET_ANKI_WORD:
     case SET_ANKI_ANSWER:
         snprintf(label, lcap, "%s", row == SET_ANKI_WORD ? "Word field" : "Answer field");
-        snprintf(value, vcap, "%s", row == SET_ANKI_WORD ? s_anki.front : s_anki.back);
+        snprintf(value, vcap, "%s", safir_anki_is_lapis(&s_anki) ? "filled in by name" : row == SET_ANKI_WORD ? s_anki.front : s_anki.back);
+        break;
+    case SET_ANKI_WAITING:
+        snprintf(label, lcap, "Cards on the SD card (A: send)");
+        if (s_anki_job == ANKI_SEND) snprintf(value, vcap, "sending...");
+        else snprintf(value, vcap, "%d", s_anki_waiting.load());
         break;
     case SET_ANKI_MODEL:
         snprintf(label, lcap, "%s", s_anki_models_n > 0 ? "Note type (\uE07B\uE07C)" : "Note type (A: load list)");
         if (s_anki_job == ANKI_LISTS || s_anki_job == ANKI_FIELDS) snprintf(value, vcap, "loading...");
+        else if (safir_anki_is_lapis(&s_anki)) snprintf(value, vcap, "%s", s_anki.model);
         else snprintf(value, vcap, "%s: %s / %s", s_anki.model, s_anki.front, s_anki.back);
         break;
     default:
@@ -2073,16 +2937,25 @@ static void setting_change(int row, int dir) {
         if (dir != 0) return;
         if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
         refresh_editor_thumb();
-        open_editor(game_has_region() ? s_scan_rect : safir_default_dialogue_rect());
+        open_editor(game_has_region() ? saved_box() : safir_default_dialogue_rect());
         return;
     case SET_GAME_RESET:
         if (dir != 0) return;
-        if (s_title_id != 0 && game_has_region() && safir_games_ini_remove(kGamesIniPath, s_title_id)) {
+        if (s_title_id != 0 && (game_has_region() || s_region_off) &&
+            (s_region_auto ? safir_games_ini_save_kind(kGamesIniPath, s_title_id, s_scan_rect, SAFIR_REGION_OFF)
+                           : safir_games_ini_remove(kGamesIniPath, s_title_id))) {
             s_region_known = false;
             refresh_game_region();
             snprintf(s_set_note, sizeof(s_set_note), "This game scans the full screen again.");
         }
         return;
+    case SET_AUTO_LEARN:
+        s_auto_box = !s_auto_box;
+        s_region_known = false;
+        refresh_game_region();
+        snprintf(s_set_note, sizeof(s_set_note), "%s", s_auto_box ? "Y always reads the whole screen."
+                                                                  : "Safir reads the whole screen, or the box you set.");
+        break;
     case SET_TEXT_HOOK: {
         s_hook_on = !s_hook_on;
         char st[96];
@@ -2090,6 +2963,25 @@ static void setting_change(int row, int dir) {
         snprintf(s_set_note, sizeof(s_set_note), "Takes effect the next time Safir starts. Now: %s", st);
         break;
     }
+    case SET_FIND_HOOK:
+        if (dir != 0) return;
+        if (!s_hook_started) { snprintf(s_set_note, sizeof(s_set_note), "Text hooks must be on (row above)."); return; }
+        if (s_title_id == 0) { snprintf(s_set_note, sizeof(s_set_note), "No game running."); return; }
+        if (text_hook_finding()) {
+            text_hook_find(false);
+            text_hook_forget(); /* a search that starts by itself with this game: not any more */
+        } else if (text_hook_is_found()) {
+            text_hook_forget();
+            snprintf(s_set_note, sizeof(s_set_note), "Removed. The game's own script is used again if it has one.");
+        } else { /* the line on the screen now is the first one */
+            text_hook_find(true);
+            s_hook_search = true;
+            s_hook_seen.clear();
+            s_settings = false;
+            s_capture_failures = 0;
+            start_scan();
+        }
+        return;
     case SET_HOOK_PANEL:
         s_hook_panel_cfg = !s_hook_panel_cfg;
         snprintf(s_set_note, sizeof(s_set_note), "%s", s_hook_panel_cfg
@@ -2113,7 +3005,7 @@ static void setting_change(int row, int dir) {
     case SET_OCR_MODEL:
         s_ocr_model_pref = (s_ocr_model_pref + 4 + step) % 4;
         snprintf(s_set_note, sizeof(s_set_note), "%s", s_ocr_model_pref == OCR_MODEL_LARGE ?
-                 "Large needs extra memory. Falls back to Auto." : "Restart Safir to apply.");
+                 "Fewest mistakes, slower scans. Restart Safir to apply." : "Restart Safir to apply.");
         break;
     case SET_INSTANT:
         if (!s_instant) {
@@ -2124,6 +3016,11 @@ static void setting_change(int row, int dir) {
             s_instant = false;
             s_pre_ready = false;
         }
+        break;
+    case SET_CPU_BOOST:
+        s_cpu_boost = !s_cpu_boost;
+        snprintf(s_set_note, sizeof(s_set_note), "%s", s_cpu_boost ? "1785 MHz only while a scan runs, then the old clock."
+                                                                   : "Scans run at the game's CPU clock.");
         break;
     case SET_TOUCH_SCAN: tsl::cfg::twoFingerLaunch = !tsl::cfg::twoFingerLaunch; break;
     case SET_ANKI:
@@ -2143,6 +3040,7 @@ static void setting_change(int row, int dir) {
     case SET_ANKI_WORD:
     case SET_ANKI_ANSWER: {
         if (s_anki_job != ANKI_IDLE) return;
+        if (safir_anki_is_lapis(&s_anki)) { snprintf(s_set_note, sizeof(s_set_note), "Lapis cards have a field for every part."); return; }
         if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Find your Anki PC first."); return; }
         if (s_anki_fields_n < 2 || strcmp(s_anki_job_model, s_anki.model)) {
             if (anki_start(ANKI_FIELDS)) snprintf(s_set_note, sizeof(s_set_note), "Reading note fields...");
@@ -2162,6 +3060,12 @@ static void setting_change(int row, int dir) {
         }
         break;
     }
+    case SET_ANKI_WAITING:
+        if (dir != 0 || s_anki_job != ANKI_IDLE || !s_anki_waiting) return;
+        if (!s_anki.host[0]) { snprintf(s_set_note, sizeof(s_set_note), "Find your Anki PC first."); return; }
+        s_anki_card[0] = '\0';
+        if (anki_start(ANKI_SEND)) snprintf(s_set_note, sizeof(s_set_note), "Sending the cards...");
+        return;
     case SET_ANKI_DECK:
     case SET_ANKI_MODEL: {
         if (s_anki_job != ANKI_IDLE) return;
@@ -2203,7 +3107,6 @@ static void setting_change(int row, int dir) {
  * screenshot and checks which grid shows the hooked text (safir_hook_geo_score, ~one JPEG
  * pass); when none does (a new place, or a line the hook missed) the open runs OCR, and that
  * scan measures the grid it saw and saves it in hook_layout.ini. */
-static bool s_hook_view = false; /* the scan words come from the hooked text */
 static SafirRect s_hv;           /* the hooked rows, screen pixels */
 static bool s_hook_panel = false; /* this view draws the hooked text in Safir's own panel */
 static SafirRect s_hp;            /* that panel, screen pixels (layer-wide) */
@@ -2235,6 +3138,39 @@ static void hook_trust_clear(void) {
 
 static void *hook_alloc(size_t n) { return malloc(n); }
 static void hook_release(void *p) { free(p); }
+
+#ifdef SAFIR_DEV
+static void dev_write_state(void) {
+    FILE *f = fopen("sdmc:/switch/safir/state.txt", "w");
+    if (!f) return;
+    const ScanWord *sw = s_sel >= 0 && s_sel < (int)s_scan_words.size() ? &s_scan_words[s_sel] : nullptr;
+    fprintf(f, "build=%s %s\ntitle_id=%016llX\noverlay_open=%d\nlayer_pos=%d,%d\nfb_size=%u,%u\nhook_view=%d\n"
+               "hook_panel=%d\nhist=%d,%u,%d\npopup=%d\nsettings=%d\nset_row=%d\ncard=%d\nscan_no=%u\nsel=%d\nword_count=%zu\n"
+               "entries=%zu\nlast_scan_ms=%u\ncapture_diag=%s\nfree_heap=%zu\npill=%s\nset_note=%s\n"
+               "card_result=%s\nsel_word=%s\n",
+            __DATE__, __TIME__, (unsigned long long)s_title_id, tsl::impl::isOverlayOpen() ? 1 : 0, (int)layer_x(),
+            (int)layer_y(), (unsigned)tsl::cfg::FramebufferWidth, (unsigned)tsl::cfg::FramebufferHeight,
+            s_hook_view ? 1 : 0, s_hook_panel ? 1 : 0, s_hist ? 1 : 0, (unsigned)s_hist_sel, s_hist_line ? 1 : 0, s_popup ? 1 : 0, s_settings ? 1 : 0, s_set_row,
+            s_card_preview ? 1 : 0, (unsigned)s_scan_no, s_sel, s_scan_words.size(), s_entries.size(),
+            (unsigned)s_last_scan_ms, safir_capture_last_diag(), largest_free_block(), s_pill, s_set_note, s_card_result,
+            sw ? sw->surface.c_str() : "");
+    /* The harness waits for this line: the file is complete. */
+    fprintf(f, "sel_box=%d,%d,%d,%d\n", sw ? (int)sw->x0 : 0, sw ? (int)sw->y0 : 0, sw ? (int)sw->x1 : 0,
+            sw ? (int)sw->y1 : 0);
+    fclose(f);
+}
+
+static void dev_log_hook_status(void) {
+    static u32 logged = 0;
+    if (!s_hook_started) return;
+    char b[384];
+    u32 gen = 0;
+    text_hook_status(b, sizeof(b), &gen);
+    if (gen == logged) return;
+    logged = gen;
+    evlog("%s", b);
+}
+#endif
 
 static bool hook_geo_eq(const SafirHookGeo &a, const SafirHookGeo &b) {
     return a.x0 == b.x0 && a.y0 == b.y0 && a.pitch16 == b.pitch16 && a.line_h == b.line_h &&
@@ -2313,6 +3249,31 @@ static bool hook_geo_save(void) {
     }
     fclose(f);
     return true;
+}
+
+/* The search for a hook gets the new line of each scan: the longest text that was not there at the
+ * scan before (lines can collect on the screen, and menus stay). */
+static void hook_search_line(void) {
+    std::vector<SafirTextRow> rows;
+    for (const auto &l : s_scan_lines) rows.push_back({ l.data(), l.size() });
+    std::vector<std::vector<uint32_t>> texts;
+    const std::vector<uint32_t> *best = nullptr, *fresh = nullptr;
+    for (size_t at = 0, first, last; at < rows.size(); at = last + 1) {
+        safir_text_same_text(rows.data(), rows.size(), at, &first, &last);
+        std::vector<uint32_t> text;
+        for (size_t k = first; k <= last; ++k) text.insert(text.end(), rows[k].cps, rows[k].cps + rows[k].n);
+        texts.push_back(std::move(text));
+    }
+    for (const auto &t : texts) {
+        if (!best || t.size() > best->size()) best = &t;
+        bool old = false;
+        for (const auto &o : s_hook_seen) old |= safir_find_same(t.data(), t.size(), o.data(), o.size());
+        if (!old && (!fresh || t.size() > fresh->size())) fresh = &t;
+    }
+    if (fresh && fresh->size() >= 8) best = fresh;
+    if (!best) return;
+    text_hook_find_line(best->data(), best->size());
+    if (best == fresh) s_hook_seen.swap(texts);
 }
 
 /* After an OCR scan: when the screen shows the hooked text, measure the textbox grid. */
@@ -2443,7 +3404,7 @@ static bool hook_finish_layout(u32 seq, unsigned shown) {
         }
     if (x1 <= x0 || y1 <= y0) return false;
     s_hv = safir_rect_make((uint16_t)x0, (uint16_t)y0, (uint16_t)(x1 - x0), (uint16_t)(y1 - y0));
-    const unsigned chars = collect_scan_words(res, shown);
+    const unsigned chars = collect_scan_words(shown);
     s_hook_view = true;
     s_no_text = false;
     s_detail[0] = '\0';
@@ -2463,11 +3424,8 @@ static bool hook_show(const SafirHookGeo &g, const uint32_t *cps, size_t n, u32 
                       int *refine_max_dx = nullptr) {
     if (refine_max_dx) *refine_max_dx = 0;
     s_prev_ocr_ok = false;
-    const unsigned shown = safir_hook_geo_layout(&g, cps, n, &s_ocr_res);
-    if (shown == 0) return false;
-    if (band_gray && g.wrap_w > 0)
-        (void)safir_hook_geo_refine_ex(&g, band_gray, band, band_sc, &s_ocr_res, refine_max_dx);
-    return hook_finish_layout(seq, shown);
+    const unsigned shown = safir_hook_geo_place(&g, cps, n, band_gray, band, band_sc, &s_ocr_res, refine_max_dx);
+    return shown != 0 && hook_finish_layout(seq, shown);
 }
 
 /* Lay out the complete hook once. The visible rows follow the selection. */
@@ -2501,10 +3459,59 @@ static bool hook_show_panel(const uint32_t *cps, size_t n, u32 seq) {
     return true;
 }
 
-/* In a scan, before OCR: the screenshot jpeg against every saved grid for the hooked text.
+/* ---- The last lines (safir_history.h): L3 opens the list, A opens a line in Safir's panel ---- */
+
+/* After an OCR scan: the dialogue joins the list. A scan of the whole screen also reads menus and
+ * signs, so it gives only what stands where a textbox would be. */
+static void history_from_scan(void) {
+    SafirRect box = s_scan_rect;
+    const bool known = s_region_saved && !(s_region_auto && s_autobox.full);
+    if (s_title_id == 0 || (!known && !safir_region_suggest(&s_ocr_res, &box))) return;
+    std::vector<uint32_t> text;
+    for (unsigned l = 0; l < s_line_box_n && l < s_scan_lines.size(); ++l) {
+        const s32 *b = s_line_box[l], cy = (b[1] + b[3]) / 2;
+        if (b[2] == 0 || cy < box.y || cy >= box.y + box.h) continue;
+        if (!text.empty()) text.push_back('\n');
+        text.insert(text.end(), s_scan_lines[l].begin(), s_scan_lines[l].end());
+    }
+    if (text.size() >= 4) text_hook_history_seen(s_title_id, text.data(), text.size());
+}
+
+static void history_open(void) {
+    u32 first, end;
+    if (!text_hook_history(s_title_id, &first, &end)) {
+        s_popup = false;
+        set_pill("No lines of this game yet");
+        return;
+    }
+    if (!s_hist_line) s_hist_sel = end - 1; /* else back at the line that was open */
+    s_popup = false;
+    s_hist = true;
+}
+
+static void history_show_line(void) {
+    uint32_t cps[SAFIR_HOOK_TEXT_MAX];
+    const size_t n = text_hook_history_line(s_hist_sel, cps, SAFIR_HOOK_TEXT_MAX);
+    BoostScope boost;
+    s_pre_ready = false; /* the instant result is gone from s_scan_words */
+    if (n == 0 || !hook_show_panel(cps, n, 0)) return;
+    s_hist = false;
+    s_hist_line = true;
+}
+
+/* Back from the list: the game's line of now, as when Safir opens. */
+static void history_close(void) {
+    s_hist = false;
+    if (!s_hist_line) return;
+    release_scan_state();
+    s_pill[0] = '\0';
+    s_scan_on_show = true;
+}
+
+/* In a scan, before OCR: the picture against every saved grid for the hooked text.
  * The bands go into the crop block (OCR has not used it yet). True: a grid showed the text
  * and the hooked text is on screen now (no OCR needed). */
-static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work, size_t work_cap) {
+static bool hook_try_grids(SafirCropFn crop, void *user, uint8_t *work, size_t work_cap) {
     static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
     TextHookMeta meta = {};
     const size_t n = hook_text_meta(cps, &meta);
@@ -2534,7 +3541,7 @@ static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work,
         const int sc = safir_hook_geo_scale(&s_hook_geos[i]);
         const size_t bytes = (size_t)((band.w + sc - 1) / sc) * ((band.h + sc - 1) / sc);
         if (used + bytes > work_cap) continue;
-        /* one JPEG pass decodes every band (outputs must not overlap) */
+        /* one pass reads every band (outputs must not overlap) */
         tg[nt] = SafirJpegTarget{ band, (uint8_t)sc, work + used };
         which[nt++] = i;
         used += (bytes + 15) & ~(size_t)15;
@@ -2547,7 +3554,7 @@ static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work,
         }
         return false;
     }
-    const int rc = safir_jpeg_crop_multi(jpeg, jpeg_size, tg, (size_t)nt);
+    const int rc = crop(user, tg, (size_t)nt);
     int best = -1, best_k = -1, best_score = -1000;
     char note[96];
     size_t nl = 0;
@@ -2605,6 +3612,26 @@ static bool hook_try_grids(const uint8_t *jpeg, size_t jpeg_size, uint8_t *work,
     return true;
 }
 
+/* The hooked text on the last good grid, checked against the picture that is on screen now and
+ * moved onto its glyphs. False: the text is not there, or the picture cannot be read. */
+static bool hook_place_on_picture(const uint32_t *cps, size_t n, unsigned *shown) {
+    const SafirHookGeo &g = s_hook_verified_geo;
+    const SafirRect band = safir_hook_geo_band(&g, cps, n, &s_ocr_res);
+    const int sc = safir_hook_geo_scale(&g);
+    if (band.w == 0 || (size_t)((band.w + sc - 1) / sc) * ((band.h + sc - 1) / sc) > kFrameCropBytes) return false;
+    if (!acquire_capture_buffers()) return false;
+    bool ok = screen_tap_begin(false);
+    if (ok) {
+        const SafirJpegTarget t = { band, (uint8_t)sc, s_capture_block };
+        ok = screen_tap_crop(&t, 1) == 0;
+        screen_tap_end();
+    }
+    ok = ok && safir_hook_geo_score(&g, cps, n, s_capture_block, band, &s_ocr_res, nullptr) >= SAFIR_HOOK_SCORE_PASS;
+    if (ok) *shown = safir_hook_geo_place(&g, cps, n, s_capture_block, band, sc, &s_ocr_res, nullptr);
+    release_capture_buffers();
+    return ok;
+}
+
 static bool hook_try_direct_open(void) {
     if (!s_scan_on_show || !s_hook_started || s_suggest_after_scan) return false;
     if (s_restarting || !tsl::impl::isOverlayOpen()) return false;
@@ -2614,8 +3641,9 @@ static bool hook_try_direct_open(void) {
     if (!__atomic_load_n(&s_overlay_visible, __ATOMIC_ACQUIRE)) return false;
     if (__atomic_load_n(&s_hide_count, __ATOMIC_ACQUIRE) != s_hide_logged) return false;
     const bool panel = s_hook_panel_cfg;
-    // A variable-width game font needs the same pixel refinement on every open.
-    if (!panel && (!s_hook_verified_ok || s_hook_verified_geo.wrap_w || s_hook_direct_streak >= 12)) return false;
+    const bool live = !panel && tap_on(); /* the picture of now checks and places the text */
+    // Without a picture a variable-width game font cannot be placed, and the grid is trusted 12 times.
+    if (!panel && (!s_hook_verified_ok || (!live && (s_hook_verified_geo.wrap_w || s_hook_direct_streak >= 12)))) return false;
     if (!s_title_id) return false;
     const u64 t0 = armGetSystemTick();
     static uint32_t cps[SAFIR_HOOK_TEXT_MAX];
@@ -2623,6 +3651,17 @@ static bool hook_try_direct_open(void) {
     const size_t n = hook_text_meta(cps, &meta);
     if (!n || !meta.attached || meta.title != s_title_id || !meta.session_gen) {
         if (panel) evlog("hook open: no hooked line yet (attached %d, %u chars), using OCR", meta.attached ? 1 : 0, (unsigned)n);
+        return false;
+    }
+    /* Nothing checks the panel's text against the picture. A hook that is only good until the game
+     * closes can lose the text (the object it reads is gone) and then keeps the last line. */
+    if (panel && meta.resting) {
+        evlog("hook open: the hook rests (text #%u), using OCR", (unsigned)meta.seq);
+        return false;
+    }
+    if (panel && meta.maybe_old && meta.title == s_hook_last_title && meta.session_gen == s_hook_last_session &&
+        meta.seq == s_hook_last_seq) {
+        evlog("hook open: the line did not change (text #%u, this hook may hold an old line), using OCR", (unsigned)meta.seq);
         return false;
     }
     unsigned shown = 0;
@@ -2636,12 +3675,13 @@ static bool hook_try_direct_open(void) {
         const u64 age = meta.now_ms - meta.last_ms;
         if (age < 220 || age > 60000) return false;
         s_prev_ocr_ok = false;
-        shown = safir_hook_geo_layout(&s_hook_verified_geo, cps, n, &s_ocr_res);
+        if (!live) shown = safir_hook_geo_layout(&s_hook_verified_geo, cps, n, &s_ocr_res);
+        else if (!hook_place_on_picture(cps, n, &shown)) return false;
         if (!shown || shown > s_hook_verified_rows || !hook_layout_complete(s_ocr_res, shown, cps, n)) return false;
     }
     ++s_scan_no;
     evlog_hold(true);
-    const bool reuse = panel && s_hook_panel && s_hook_view && !s_pre_ready &&
+    const bool reuse = panel && s_hook_panel && s_hook_view && !s_hist_line && !s_pre_ready &&
                        meta.title == s_hook_last_title && meta.session_gen == s_hook_last_session &&
                        meta.seq == s_hook_last_seq && !s_scan_words.empty();
     if (reuse) select_word(s_sel < 0 ? 0 : s_sel);
@@ -2693,6 +3733,10 @@ public:
 
     void draw_locked(tsl::gfx::Renderer *r) {
         draw_frame(r);
+#ifdef SAFIR_DEV
+        /* Not while a scan is pending: then the layer is kept empty for the screenshot. */
+        if (s_capture_countdown == 0 && !s_scan_mid && dev_cmd_take(DEV_SHOT)) dev_save_shot();
+#endif
     }
 
     void draw_frame(tsl::gfx::Renderer *r) {
@@ -2713,6 +3757,8 @@ public:
             draw_editor(r);
         } else if (s_settings) {
             draw_settings(r);
+        } else if (s_hist) {
+            draw_history(r);
         } else if (s_card_preview && s_entry >= 0 && s_entry < (int)s_entries.size() &&
                    s_sel >= 0 && s_sel < (int)s_scan_words.size()) {
             draw_card(r);
@@ -2732,7 +3778,7 @@ public:
     virtual bool onTouch(tsl::elm::TouchEvent event, s32 currX, s32 currY, s32 prevX, s32 prevY, s32 initialX,
                          s32 initialY) override {
         (void)prevX; (void)prevY; (void)initialX; (void)initialY;
-        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings || s_card_preview) return true;
+        if (event != tsl::elm::TouchEvent::Touch || s_capture_countdown > 0 || s_settings || s_hist || s_card_preview) return true;
         if (s_dictionary_menu) return true;
         if (s_tutorial_page >= 0) { /* tap: next page */
             if (++s_tutorial_page >= kTutorialPages) finish_tutorial();
@@ -2802,8 +3848,9 @@ private:
             r->drawString(label.c_str(), false, kPad, y, size, a(color));
         };
         line(std::string("Anki    ") + s_anki.deck + "  /  " + s_anki.model, 25, kBodyFont, kReading);
-        line(std::string(s_anki.front) + "    " + e.headword, 57, kHeadFont, kText);
-        line(std::string(s_anki.back) + "    " + e.reading, 83, kBodyFont, kReading);
+        const bool lapis = safir_anki_is_lapis(&s_anki);
+        line(lapis ? e.headword : std::string(s_anki.front) + "    " + e.headword, 57, kHeadFont, kText);
+        line(lapis ? e.reading : std::string(s_anki.back) + "    " + e.reading, 83, kBodyFont, kReading);
         const auto &gloss = s_layout.gloss;
         for (int i = 0; i < (int)gloss.size() && 110 + i * kGlossLine <= H - 115; ++i)
             line(gloss[i], 110 + i * kGlossLine, kGlossFont, kGloss);
@@ -2812,7 +3859,10 @@ private:
         const char *status = s_anki_job == ANKI_SEND ? "Sending..." : s_card_result[0] ? s_card_result :
                              !s_anki.host[0] ? "X  Set up AnkiConnect on your PC" : "Ready to add";
         line(status, H - 46, kSmallFont, kRule);
-        line("A add    Y sentence    X setup    B back", H - 14, kSmallFont, kText);
+        line(!lapis ? "A add    Y sentence    X setup    B back"
+                    : s_hist_line ? "A add    Y sentence    X setup    B back"
+                    : s_card_picture ? "A add    Y sentence    R picture: on    X setup    B back"
+                                     : "A add    Y sentence    R picture: off    X setup    B back", H - 14, kSmallFont, kText);
     }
 
     void draw_settings(tsl::gfx::Renderer *r) {
@@ -2865,6 +3915,40 @@ private:
             y += 24;
         }
         r->drawString(" pick    change    back", false, kPad, std::min<s32>(H - 10, y + 16), kSmallFont, a(kDim));
+    }
+
+    /* The last lines of the game, the newest at the bottom, one row each. */
+    void draw_history(tsl::gfx::Renderer *r) {
+        const s32 W = tsl::cfg::FramebufferWidth, H = tsl::cfg::FramebufferHeight, row_h = 28;
+        if (!move_layer(r, (1280 - W) / 2, 6)) return;
+        r->drawRect(0, 0, W, H, a(kBg));
+        u32 first, end;
+        if (!text_hook_history(s_title_id, &first, &end)) { s_hist = false; return; }
+        const int count = (int)(end - first), sel = std::clamp((int)(s_hist_sel - first), 0, count - 1);
+        s_hist_sel = first + (u32)sel;
+        char pos[24];
+        snprintf(pos, sizeof(pos), "%d / %d", sel + 1, count);
+        r->drawString("Last lines", false, kPad, 26, kBodyFont, a(kAccent));
+        r->drawString(pos, false, W - kPad - text_w(r, pos, kSmallFont), 26, kSmallFont, a(kDim));
+        const int shown = std::min((H - 38 - 28) / row_h, count);
+        const int top = std::clamp(sel - shown / 2, 0, count - shown);
+        for (int i = 0; i < shown; ++i) {
+            const s32 y = 38 + i * row_h;
+            uint32_t cps[80]; /* wider than any popup */
+            const size_t n = text_hook_history_line(first + (u32)(top + i), cps, 80);
+            std::string s;
+            for (size_t k = 0; k < n; ++k) {
+                char u[4];
+                s.append(u, safir_utf8_encode(cps[k] == '\n' ? ' ' : cps[k], u));
+            }
+            if (top + i == sel) {
+                r->drawRect(0, y, W, row_h, a(kStrip));
+                r->drawRect(0, y, 4, row_h, a(kAccent));
+            }
+            r->drawString(fit_text(r, s.c_str(), kBodyFont, W - 2 * kPad).c_str(), false, kPad, y + 20, kBodyFont,
+                          a(top + i == sel ? kText : kGloss));
+        }
+        r->drawString("\uE0A0 look up    \uE07B\uE07C page    \uE0A1 back", false, kPad, H - 10, kSmallFont, a(kDim));
     }
 
     void draw_app_update(tsl::gfx::Renderer *r, int state, unsigned percent, bool busy) {
@@ -2995,7 +4079,7 @@ private:
             y += shown * 20 + 2 * kPad;
         }
         char hint[160];
-        snprintf(hint, sizeof(hint), " rescan    word    settings    back to game    %s scan    exit",
+        snprintf(hint, sizeof(hint), " rescan    word    settings    back    L3 last lines    %s scan    exit",
                  s_scan_combo_name);
         s32 hw = std::min<s32>(W, text_w(r, hint, kSmallFont) + 2 * kPad);
         r->drawRect((W - hw) / 2, y, hw, 24, a(kBg));
@@ -3137,7 +4221,11 @@ private:
             const s32 avail = W - 2 * kPad;
             char hint[256];
             snprintf(hint, sizeof(hint), "%s    %s", s_pill, kCtrls);
-            if (text_w(r, hint, kSmallFont) > avail) {
+            if (s_hook_search) {
+                snprintf(hint, sizeof(hint), "%s", s_pill);
+            } else if (s_hist_line) {
+                snprintf(hint, sizeof(hint), "Earlier line    \uE07B\uE07C word    \uE0A1 last lines    \uE0A3 read the screen");
+            } else if (text_w(r, hint, kSmallFont) > avail) {
                 char prefix[sizeof(s_pill)];
                 snprintf(prefix, sizeof(prefix), "%s", s_pill);
                 if (char *sep = strstr(prefix, "  |  ")) *sep = '\0';
@@ -3336,7 +4424,9 @@ static void release_scan_state(void) {
     s_card_preview = false;
     s_hook_view = false;
     s_hook_panel = false;
+    s_hist_line = false;
     s_line_box_n = 0;
+    s_pend_line = s_pend_end = 0;
     std::vector<ScanWord>().swap(s_scan_words);
     std::vector<std::vector<uint32_t>>().swap(s_scan_lines);
     std::vector<EntryView>().swap(s_entries);
@@ -3357,11 +4447,18 @@ static void refresh_game_region(void) {
         if (R_FAILED(pminfoGetProgramId(&tid, pid))) tid = 0;
     }
     if (s_region_known && tid == s_title_id) return;
+    if (tid != s_title_id) screen_tap_forget(); /* the last game's buffers are gone */
     s_title_id = tid;
     s_region_known = true;
     SafirRect r;
-    bool from_ini = tid != 0 && safir_games_ini_load(kGamesIniPath, tid, &r);
+    int kind = SAFIR_REGION_HAND;
+    bool from_ini = tid != 0 && safir_games_ini_load_kind(kGamesIniPath, tid, &r, &kind);
+    if (kind == SAFIR_REGION_AUTO && !s_auto_box) from_ini = false;
     s_region_saved = from_ini;
+    s_region_auto = from_ini && kind == SAFIR_REGION_AUTO;
+    s_region_off = kind == SAFIR_REGION_OFF;
+    s_auto_rescan = false;
+    safir_autobox_reset(&s_autobox, s_region_auto ? &r : nullptr);
     if (!from_ini) {
         /* Default: scan the whole screen (any text box layout, NVL pages). */
         r = safir_rect_make(0, 0, SAFIR_SCREEN_WIDTH, SAFIR_SCREEN_HEIGHT);
@@ -3369,11 +4466,30 @@ static void refresh_game_region(void) {
     s_scan_rect = r;
     if (tid != 0) {
         snprintf(s_region_status, sizeof(s_region_status), "Game %016llX: %s %u,%u %ux%u", (unsigned long long)tid,
-                 from_ini ? "region from games.ini" : "full screen", r.x, r.y, r.w, r.h);
+                 s_region_auto ? "learned textbox" : from_ini ? "region from games.ini" : "full screen", r.x, r.y, r.w, r.h);
     } else {
         snprintf(s_region_status, sizeof(s_region_status), "No game detected: full screen");
     }
     evlog("%s", s_region_status);
+}
+
+/* After every OCR scan: learn the game's textbox, or notice that the learned one hides something. */
+static void autobox_after_scan(SafirRect scanned, const SafirOcrResult *res) {
+    s_auto_rescan = false;
+    if (!s_auto_box || s_title_id == 0 || s_region_off || (s_region_saved && !s_region_auto) || s_suggest_after_scan ||
+        s_hook_search)
+        return;
+    const SafirAutoBoxResult r = safir_autobox_scan(&s_autobox, scanned, res);
+    const SafirRect b = s_autobox.box;
+    if (r == SAFIR_AUTOBOX_RESCAN) {
+        s_auto_rescan = true;
+        evlog("textbox: %s: the whole screen next", s_autobox.checking ? "there may be more text" : "no text in it");
+    } else if (r == SAFIR_AUTOBOX_SAVE) {
+        s_region_saved = s_region_auto = true;
+        const bool ok = safir_games_ini_save_kind(kGamesIniPath, s_title_id, b, SAFIR_REGION_AUTO);
+        evlog("textbox learned: %u,%u %ux%u%s", b.x, b.y, b.w, b.h, ok ? "" : " (games.ini not written)");
+    }
+    s_scan_rect = safir_autobox_rect(&s_autobox);
 }
 
 static void start_scan_after(int frames) {
@@ -3381,6 +4497,7 @@ static void start_scan_after(int frames) {
         evlog("scan request (%d frames) ignored: countdown already %d", frames, s_capture_countdown);
         return;
     }
+    if (tap_on()) frames = 1; /* the popup is not in a direct read */
     evlog("scan request: capture in %d frames (popup was %s, word %d)", frames, s_popup ? "open" : "closed", s_sel);
     s_capture_countdown = frames;
     s_popup = false;
@@ -3409,7 +4526,38 @@ public:
         mutexUnlock(&s_engine_mx);
     }
 
+#ifdef SAFIR_DEV
+    /* Commands from the test build's cmd file. True: the overlay is being hidden. */
+    static bool dev_update(void) {
+        static u64 keys = 0;
+        if (dev_cmd_take(DEV_RELOAD)) dev_reload_config();
+        if (dev_cmd_take(DEV_STATE)) dev_write_state();
+        dev_log_hook_status();
+        char pic[48];
+        if (s_capture_countdown == 0 && !s_scan_mid && dev_cmd_take_replay(pic, sizeof(pic))) {
+            snprintf(s_replay, sizeof(s_replay), "sdmc:/switch/safir/bench/%s", pic);
+            s_scan_is_on_show = false;
+            start_scan_after(kBlankFramesBeforeCapture);
+        }
+        keys |= dev_cmd_take_keys();
+        if (tsl::Overlay::get()->fadeAnimationPlaying()) return false;
+        if (dev_cmd_take(DEV_HIDE)) {
+            keys = 0;
+            tsl::Overlay::get()->hide();
+            return true;
+        }
+        if (keys != 0 && ((keys & HidNpadButton_B) || (s_capture_countdown == 0 && !s_scan_mid))) {
+            tsl::impl::injectKeyFromThread(keys);
+            keys = 0;
+        }
+        return false;
+    }
+#endif
+
     void update_locked() {
+#ifdef SAFIR_DEV
+        if (dev_update()) return;
+#endif
         if (s_scan_mid) { /* the "Scanning..." frame is on screen: decode, OCR, dictionary */
             run_scan_finish();
             after_scan();
@@ -3421,8 +4569,19 @@ public:
                 snprintf(s_set_note, sizeof(s_set_note), "%s", m);
                 set_pill("%s", m);
             }
+            if (s_hook_search && s_capture_countdown == 0) {
+                const bool on = text_hook_finding();
+                text_hook_status(m, sizeof(m), nullptr);
+                if (strcmp(m, s_pill) != 0) set_pill("%s", m);
+                if (!on) s_hook_search = false; /* its last words stay */
+            }
         }
         if (s_dictionary_menu) return;
+        if (s_pend_line < s_pend_end && s_capture_countdown == 0 && !s_scan_on_show) {
+            BoostScope boost;
+            look_up_pending(false);
+            if (s_pend_line >= s_pend_end) evlog("scan #%u: all %zu words", (unsigned)s_scan_no, s_scan_words.size());
+        }
         /* Reopen detection that does not depend on how the overlay was closed. While it is
          * hidden, libtesla's main thread sleeps in eventWait, so update() stops running; a
          * gap of more than 0.5 s between two updates means it was closed and opened again.
@@ -3467,6 +4626,9 @@ public:
         if (s_scan_on_show && s_instant && s_pre_ready && !s_scan_words.empty()) {
             /* Instant scan: the background thread already read this screen. */
             refresh_game_region();
+            uint16_t tw = 0, th = 0;
+            if (s_pre_title == s_title_id && prescan_direct_thumb(&tw, &th)) /* is it still the screen? */
+                (void)safir_prescan_step(&s_pre, s_pre_thumb, tw, th, now_ms(), 0);
             const u64 t = now_ms();
             const u32 max_age = safir_prescan_interval_ms(&s_pre, t) + 500;
             if (s_pre_title == s_title_id && safir_prescan_cache_valid(&s_pre, t, max_age)) {
@@ -3510,10 +4672,19 @@ public:
     /* After a scan (whole, or finished by run_scan_finish): selection, textbox suggestion,
      * retries. */
     void after_scan() {
+        if (s_auto_rescan) {
+            s_auto_rescan = false;
+            start_scan_after(kFramesBeforeFirstCapture);
+            return;
+        }
         {
             {
                 s_entries_for = -1;
-                if (!s_scan_words.empty()) select_word(0);
+                if (!s_scan_words.empty() && !s_hook_search) {
+                    BoostScope boost;
+                    select_word(0);
+                    evlog("scan #%u: first words after %u ms", (unsigned)s_scan_no, (unsigned)ms_since(s_sc.scan_t0));
+                }
                 if (s_suggest_after_scan && s_capture_failures == 0) {
                     s_suggest_after_scan = false;
                     SafirRect sb;
@@ -3529,7 +4700,7 @@ public:
                     s_region_known = false;
                     refresh_game_region(); /* back to the saved box until A */
                     s_pre_ready = false;   /* an instant result from the full screen is not this box's */
-                } else if (!s_region_saved && s_title_id != 0 && s_offered_title != s_title_id && !s_scan_words.empty()) {
+                } else if (!s_auto_box && !s_region_saved && s_title_id != 0 && s_offered_title != s_title_id && !s_scan_words.empty()) {
                     SafirRect sb;
                     if (safir_region_suggest(&s_ocr_res, &sb)) {
                         s_offered_title = s_title_id;
@@ -3615,7 +4786,7 @@ public:
             if (keysDown & HidNpadButton_B) { s_edit = false; return true; }
             if (keysDown & HidNpadButton_A) {
                 /* The same box again (A pressed fast many times): nothing to write. */
-                const bool same = game_has_region() && s_scan_rect.x == s_edit_rect.x && s_scan_rect.y == s_edit_rect.y &&
+                const bool same = game_has_region() && !s_region_auto && s_scan_rect.x == s_edit_rect.x && s_scan_rect.y == s_edit_rect.y &&
                                   s_scan_rect.w == s_edit_rect.w && s_scan_rect.h == s_edit_rect.h;
                 if (same) {
                     snprintf(s_set_note, sizeof(s_set_note), "This textbox is already saved.");
@@ -3654,6 +4825,7 @@ public:
                     s_set_row = s_anki.host[0] ? SET_ANKI_DECK : SET_ANKI;
                     snprintf(s_set_note, sizeof(s_set_note), "A loads options. Left/right selects. Minus previews.");
                 } else if (keysDown & HidNpadButton_Y) s_card_sentence = !s_card_sentence;
+                else if (keysDown & HidNpadButton_R) s_card_picture = !s_card_picture;
                 else if ((keysDown & HidNpadButton_A) && s_entry >= 0 && s_entry < (int)s_entries.size() &&
                          s_sel >= 0 && s_sel < (int)s_scan_words.size()) add_to_anki();
             }
@@ -3686,6 +4858,17 @@ public:
             if (keysDown & HidNpadButton_AnyLeft) setting_change(s_set_row, -1);
             return true;
         }
+        if (s_hist) {
+            const int page = 8;
+            if (keysDown & (HidNpadButton_B | HidNpadButton_StickL)) history_close();
+            else if (keysDown & HidNpadButton_A) history_show_line();
+            else if (keysDown & HidNpadButton_AnyUp) s_hist_sel -= 1; /* draw_history keeps it in the list */
+            else if (keysDown & HidNpadButton_AnyDown) s_hist_sel += 1;
+            else if (keysDown & HidNpadButton_AnyLeft) s_hist_sel -= page;
+            else if (keysDown & HidNpadButton_AnyRight) s_hist_sel += page;
+            return true;
+        }
+        if (keysDown & HidNpadButton_StickL) { history_open(); return true; }
         if (keysDown & HidNpadButton_X) {
             s_settings = true;
             s_set_note[0] = '\0';
@@ -3694,12 +4877,22 @@ public:
 
         if (keysDown & HidNpadButton_B) {
             if (s_popup) { s_popup = false; return true; }
+            if (s_hist_line) { history_open(); return true; }
             /* Hide, back to the game. Returning false would make libtesla call goBack(),
              * which unloads safir to the Tesla menu when Tesla launched it. */
             tsl::Overlay::get()->hide();
             return true;
         }
-        if (keysDown & HidNpadButton_Y) { s_hook_check = false; s_capture_failures = 0; start_scan(); return true; }
+        if (keysDown & HidNpadButton_Y) {
+            s_hook_check = false;
+            s_capture_failures = 0;
+            if (s_region_auto) { /* Y: the user wants what the box does not show */
+                s_autobox.full = true;
+                s_scan_rect = safir_autobox_rect(&s_autobox);
+            }
+            start_scan();
+            return true;
+        }
         if ((keysDown & HidNpadButton_Minus) && s_popup && s_sel >= 0 && s_sel < (int)s_scan_words.size() &&
             s_entry >= 0 && s_entry < (int)s_entries.size()) {
             s_card_preview = true;
@@ -3771,8 +4964,17 @@ public:
         static const size_t kGlyphArena = 160 * 1024;
         /* Text hooks: the script arena and the hook thread's stack (switch/text_hook.c). */
         const size_t kHookBytes = SAFIR_JS_ARENA_BYTES + 64 * 1024;
+        /* Direct reads: the block, and libnx' nv transfer memory (256 KB), which the popup would take
+         * later anyway. First, because the sizes below depend on whether it works here. */
+        if (s_direct_read) {
+            s_tap_mem = aligned_alloc(0x1000, SCREEN_TAP_BYTES);
+            if (s_tap_mem && !screen_tap_open(s_tap_mem, SCREEN_TAP_BYTES)) {
+                free(s_tap_mem);
+                s_tap_mem = nullptr;
+            }
+        }
         choose_ocr_model(kPageCacheBytes + kGlyphSlots * sizeof(SafirGlyph) + kGlyphArena +
-                         (s_hook_on ? kHookBytes : 0)); /* the biggest one first */
+                         (s_tap_mem ? kPrescanStackBytes + (s_instant ? sizeof(PrescanState) : 0) : 0) + (s_hook_on ? kHookBytes : 0)); /* the biggest one first */
         s_page_cache = malloc(kPageCacheBytes);
         {
             SafirGlyph *slots = (SafirGlyph *)malloc(kGlyphSlots * sizeof(SafirGlyph));
@@ -3807,16 +5009,31 @@ public:
                 evlog("instant scan off: %s", note);
             }
         }
+        if (s_tap_mem && !prescan_start_thread()) evlog("no background thread: the first scan of a game takes a screenshot");
+#ifdef SAFIR_DEV
+        {
+            const DevCmdCfg dc = { restart_self, dev_unload, dev_show, dev_write_hook_state, dev_tap };
+            dev_cmd_start(&dc);
+        }
+#endif
+        s_anki_waiting = anki_waiting_cards(nullptr, 0);
         choose_popup_size();          /* then the widest popup layer that still fits */
         choose_shared_model();        /* share_popup_memory=1: the model that fits in it */
 
         safir_ledger_init();
+        safir_ocr_vocr_set_runner(scan_threads_run, SAFIR_SCAN_WORKERS);
+#ifdef SAFIR_DEV
+        safir_ocr_vocr_set_clock([]() -> uint64_t { return armTicksToNs(armGetSystemTick()) / 1000ULL; });
+#endif
 
         refresh_game_region();
         evlog("overlay loaded (build " __DATE__ " " __TIME__ "); scan combo %s", s_scan_combo_name);
         evlog("%s", app_update_tag());
         evlog("%s", s_ocr_model_note);
+        evlog("%s", s_res_note);
         evlog("caps:sc at start: %s (rc=0x%x)", R_SUCCEEDED(caps_rc) ? "open" : "failed", (unsigned)caps_rc);
+        evlog("direct read %s%s", !s_direct_read ? "off (config)" : s_tap_mem ? "on: " : "not available: ",
+              s_direct_read ? screen_tap_status() : "");
         evlog("text hooks %s", s_hook_started ? "started" : !s_hook_on ? "off (config)" : s_hook_low_mem ? "off: memory" : "off: could not start");
     }
 
@@ -3828,17 +5045,23 @@ public:
          * dictionary's FILE* was still open: libc's exit() then flushed that stream
          * through a NULL devoptab entry. Stop the worker, close every file, THEN unmount. */
         evlog_hold(false);
+#ifdef SAFIR_DEV
+        dev_cmd_stop();
+        evlog("exit%s", s_restarting ? " (restart or unload)" : "");
+#endif
         text_hook_stop();             /* the game's instructions back, detached, joined */
         free(s_hook_arena);
         s_hook_arena = nullptr;
         s_hook_started = false;
         prescan_stop_thread();        /* joined before anything it uses is closed */
+        s_anki_stop = true;
         safir_net_cancel();
         anki_join();
         free(s_pre_state);
         s_pre_state = nullptr;
 
         safir_dict_close(&s_switch_dict);
+        safir_names_close(&s_names);
         s_dict_loaded = false;
 
         safir_dict_set_page_cache(&s_switch_dict, nullptr, 0);
@@ -3846,6 +5069,9 @@ public:
         s_page_cache = nullptr;
 
         release_capture_buffers();
+        screen_tap_close();
+        free(s_tap_mem);
+        s_tap_mem = nullptr;
 
         fsdevUnmountDevice("sdmc");
         safir_caps_release();
@@ -3859,6 +5085,7 @@ public:
         s_pre_fg = true;            /* the instant-scan thread stands down */
         s_scan_on_show = true;      /* every time the overlay opens: scan what is on screen */
         s_settings = false;
+        s_hist = false;
         s_card_preview = false;
         s_combo_edit = false;
         if (s_suggest_after_scan) { /* "Find the textbox" did not finish: back to the saved box */

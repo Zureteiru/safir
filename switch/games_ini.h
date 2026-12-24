@@ -25,6 +25,13 @@ bool safir_games_ini_load(const char *ini_path, uint64_t title_id, SafirRect *ou
  */
 bool safir_games_ini_save(const char *ini_path, uint64_t title_id, SafirRect rect);
 
+/* Where a game's section comes from: the user, the automatic textbox ("textbox=auto"), or the user
+ * who does not want an automatic textbox in this game ("textbox=off", no rectangle). */
+enum { SAFIR_REGION_HAND = 0, SAFIR_REGION_AUTO, SAFIR_REGION_OFF };
+/** As safir_games_ini_load / _save; *kind (may be NULL) also when it returns false. */
+bool safir_games_ini_load_kind(const char *ini_path, uint64_t title_id, SafirRect *out_rect, int *kind);
+bool safir_games_ini_save_kind(const char *ini_path, uint64_t title_id, SafirRect rect, int kind);
+
 /** Removes the TitleID's section (the game goes back to full-screen scans). */
 bool safir_games_ini_remove(const char *ini_path, uint64_t title_id);
 
