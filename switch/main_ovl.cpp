@@ -3954,7 +3954,7 @@ private:
     void draw_app_update(tsl::gfx::Renderer *r, int state, unsigned percent, bool busy) {
         const int W = tsl::cfg::FramebufferWidth;
         char source[96], message[96];
-        snprintf(source, sizeof(source), "Safir v0.4 (build %u)", (unsigned)SAFIR_APP_VERSION);
+        snprintf(source, sizeof(source), "Safir v0.41 (build %u)", (unsigned)SAFIR_APP_VERSION);
         const char *note = "Check for a newer Safir?";
         if (state == DICT_CHECKING) note = "Checking for updates...";
         if (state == DICT_FETCHING) {
